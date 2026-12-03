@@ -126,7 +126,8 @@ fn read_ed25519_keypair(bytes: &[u8], name: &str) -> Result<Ed25519KeyPair, Tapa
 
 /// An `AuthenticationRequest` whose Ed25519 signature has been verified.
 ///
-/// The four context fields are returned verbatim; Android sanitizes them for display.
+/// The caller-context fields (including `action_kind`) are returned verbatim; Android
+/// sanitizes them for display.
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct ParsedAuthRequest {
     /// 32-byte challenge the Server must answer with a Grant or Denial.

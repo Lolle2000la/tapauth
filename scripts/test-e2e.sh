@@ -736,8 +736,8 @@ case "${TAPAUTH_E2E_SELFTEST:-}" in
         # built with rp_dump so the lines stay separate lines — `$(...)` strips
         # only the trailing newline, and a fixture that collapsed into one line
         # would satisfy every case below for the wrong reason.
-        RP_SCOPE='D AuthRequestManager: Auth request caller context: pamService=e2e-ctx-race, processName=e2e-ctx-proc-race, commandPreview=/tmp/x pam-auth u 30 t'
-        RP_OTHER_SCOPE='D AuthRequestManager: Auth request caller context: pamService=e2e-ctx-ble, processName=e2e-ctx-proc-ble, commandPreview=/tmp/y pam-auth u 30 t'
+        RP_SCOPE='D AuthRequestManager: Auth request caller context: pamService=e2e-ctx-race, processName=e2e-ctx-proc-race, actionKind=OTHER, commandPreview=/tmp/x pam-auth u 30 t'
+        RP_OTHER_SCOPE='D AuthRequestManager: Auth request caller context: pamService=e2e-ctx-ble, processName=e2e-ctx-proc-ble, actionKind=OTHER, commandPreview=/tmp/y pam-auth u 30 t'
         rp_dump() {
             local line
             for line in "$@"; do printf '%s\n' "$line"; done

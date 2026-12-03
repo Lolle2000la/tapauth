@@ -1282,10 +1282,9 @@ mod tests {
     /// caller the kernel names `polkit-agent-helper-1` is shown as `polkit-1` and
     /// the prompt is labelled `Polkit`, even though the request claims `sudo`.
     ///
-    /// The defect this catches: deriving the kind from the request's
-    /// self-reported `pam_service` instead of the resolved one, which both mislabels
-    /// the helper's prompt and would let a caller pick the `Polkit` label by
-    /// claiming it.
+    /// The defect this catches: deriving the kind from the request's self-reported
+    /// `pam_service` before applying the kernel-visible helper override, which
+    /// mislabels the helper's prompt as the request's claimed service (e.g. `sudo`).
     #[test]
     fn the_polkit_override_reaches_the_resolved_action_kind() {
         let proc = FakeProc::default().with_cmdline(&["polkit-agent-helper-1", "polkit-1", "luca"]);
@@ -1295,6 +1294,18 @@ mod tests {
             ctx.pam_service, POLKIT_SERVICE,
             "the resolved service is the override"
         );
+        assert_eq!(ctx.action_kind, ActionKind::Polkit);
+    }
+
+    /// A non-helper caller that reports `pam_service = "polkit-1"` selects the
+    /// `Polkit` label. The service is self-reported, and the kind is a display
+    /// hint — not a kernel attribution or an authorization guarantee. Only the
+    /// kernel-visible helper identity overrides the service; it does not
+    /// authenticate a claimed one.
+    #[test]
+    fn a_reported_polkit_service_selects_the_label_without_kernel_evidence() {
+        let proc = FakeProc::default().with_cmdline(&["not-the-helper"]);
+        let (ctx, _) = resolve_captured(&proc, 20_012, &request("polkit-1", "spoofed"));
         assert_eq!(ctx.action_kind, ActionKind::Polkit);
     }
 

@@ -22,7 +22,7 @@
     <string name="action_kind_remote">Remote login</string>
     <string name="action_kind_login">Login</string>
     <string name="action_kind_screen_unlock">Unlock screen</string>
-    <string name="action_kind_polkit">System policy prompt</string>
+    <string name="action_kind_polkit">Policy prompt</string>
 
     <!-- Pairing Screen -->
     <string name="pairing_title">Device Pairing</string>

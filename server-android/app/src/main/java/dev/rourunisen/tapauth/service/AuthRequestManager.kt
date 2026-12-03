@@ -93,9 +93,10 @@ class AuthRequestManager private constructor() {
     /**
      * Submit an authentication request for user approval Returns a request ID
      *
-     * The four context parameters carry the Client's signed caller context (§3.3); they are
-     * defaults so BLE/older call sites keep compiling, and they appear before [callback] because a
-     * trailing lambda always binds to the last parameter.
+     * The caller-context parameters (including [actionKind]) carry the Client's signed caller
+     * context (§3.3); the string parameters are defaults so BLE/older call sites keep compiling,
+     * but [actionKind] is required so a third transport or call site cannot silently omit it. They
+     * appear before [callback] because a trailing lambda always binds to the last parameter.
      */
     fun submitRequest(
         context: Context,
@@ -111,7 +112,7 @@ class AuthRequestManager private constructor() {
         processName: String = "",
         commandPreview: String = "",
         ttyPresent: Boolean = false,
-        actionKind: ActionKind = ActionKind.UNSPECIFIED,
+        actionKind: ActionKind,
         callback: (approved: Boolean, challenge: ByteArray?, explicitDenial: Boolean) -> Unit,
     ): String {
         // Derive stable notification ID from challenge bytes (SHA-256 -> first 4 bytes -> int)

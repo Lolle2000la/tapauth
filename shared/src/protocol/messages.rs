@@ -312,6 +312,11 @@ pub fn create_auth_request_with_challenge(
 
 /// Map a wire `ActionKind` value to a display kind.
 ///
+/// This is the Rust-side equivalent of the mapping the shipped phone performs: it is
+/// used by Rust tests and any future Rust consumer, but the shipped Android path
+/// deliberately does **not** call it. There the raw `i32` crosses the FFI boundary
+/// unchanged and Kotlin maps it (unknown ids included) in `ActionKind.fromWire`.
+///
 /// Unlike the algorithm enums, an unknown `action_kind` id is **not** an error:
 /// this field is a display hint, so a newer Client talking to an older phone must
 /// not fail. An id this build cannot name — and an absent field, which prost
@@ -1270,6 +1275,11 @@ mod tests {
         };
 
         let wire = request.encode_to_vec();
+        assert!(
+            wire.windows(2)
+                .any(|w| w == [0x48u8, ActionKind::Polkit as u8].as_slice()),
+            "the encoded request must carry field 9 (key 0x48) with the Polkit value"
+        );
         let legacy = LegacyAuthRequest::decode(wire.as_slice())
             .expect("an old decoder must decode a request carrying field 9");
         assert_eq!(legacy.challenge, challenge);
@@ -1384,6 +1394,11 @@ mod tests {
             "worst-case EncryptedPacket with action_kind = {measured} bytes \
              (BLE GATT budget {})",
             crate::models::ble::MAX_GATT_PAYLOAD_BYTES
+        );
+        assert_eq!(
+            measured, 469,
+            "worst-case EncryptedPacket with action_kind changed; update the documented bound in \
+             docs/design-documents/protocol/authentication-flow.md"
         );
         assert!(
             measured <= crate::models::ble::MAX_GATT_PAYLOAD_BYTES,
