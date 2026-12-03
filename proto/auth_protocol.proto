@@ -48,6 +48,34 @@ enum PayloadType {
   PAYLOAD_TYPE_AUTH_CANCEL = 5;
 }
 
+// What kind of action an AuthenticationRequest asks the user to approve.
+//
+// This is a DISPLAY HINT ONLY. The daemon derives it from the caller's PAM
+// service and process so the phone can label the prompt ("sudo", "screen
+// unlock", ...). It must NEVER gate an authorization decision: authorization
+// stays `allowed_users` (plus the user's own answer on the phone), and the kind
+// is no more trusted than the `pam_service` it is derived from: for a
+// non-helper caller that service is self-reported, and the kernel-visible helper
+// check does not authenticate a claimed service.
+//
+// UNKNOWN-VALUE POLICY, deliberately different from SymmetricAlgorithm /
+// HashAlgorithm (where an unknown id is REFUSED): `action_kind` is a display
+// hint, so a newer Client talking to an older Server must not fail. An older
+// Server simply ignores this additive field, and a Client decoding an unknown id
+// (or an absent field) maps it to ACTION_KIND_UNSPECIFIED at display time — never
+// to a decode error and never to a blank prompt. Do not "correct" this to match
+// the algorithm enums.
+enum ActionKind {
+  ACTION_KIND_UNSPECIFIED = 0;
+  ACTION_KIND_OTHER = 1;
+  ACTION_KIND_SUDO = 2;
+  ACTION_KIND_SU = 3;
+  ACTION_KIND_REMOTE = 4;
+  ACTION_KIND_LOGIN = 5;
+  ACTION_KIND_SCREEN_UNLOCK = 6;
+  ACTION_KIND_POLKIT = 7;
+}
+
 // ============================================================================
 // Post-Pairing Authentication Messages (Inner Payloads of WrapperMessage)
 // ============================================================================
@@ -71,6 +99,12 @@ message AuthenticationRequest {
   string process_name = 6;
   string command_preview = 7;
   bool tty_present = 8;
+
+  // Display hint naming the kind of action being approved (see ActionKind).
+  // Derived by the daemon; it must NEVER gate an authorization decision and is
+  // never trusted. An older Server ignores it, and absence or an unknown value
+  // decodes to ACTION_KIND_UNSPECIFIED for display.
+  ActionKind action_kind = 9;
 }
 
 // Sent by the Server (Android) when the user approves the authentication request.

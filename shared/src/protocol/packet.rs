@@ -454,6 +454,7 @@ mod tests {
                 command_preview: &command_preview,
             },
             true,
+            ActionKind::Unspecified,
         )
         .unwrap();
         assert_eq!(request.username.len(), 32);
@@ -478,6 +479,9 @@ mod tests {
         // signed WrapperMessage (14B domain + 3 be32 words are only in the signature
         // transcript, not on the wire) -> 467-byte EncryptedPacket
         // (18B temporal_identifier + 2B algorithm + 12B nonce + 416B plaintext + 16B tag).
+        // This is the pre-field-9 baseline with `ActionKind::Unspecified`; the field-9
+        // worst case (a non-default kind) is pinned at 469 in
+        // `worst_case_request_with_action_kind_fits_ble_gatt_budget` (messages.rs).
         assert_eq!(
             measured, 467,
             "worst-case signed EncryptedPacket size changed"

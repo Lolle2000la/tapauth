@@ -12,6 +12,18 @@
     <string name="general_error">Error</string>
     <string name="general_warning">Warning</string>
 
+    <!-- Authentication Request Prompt: the ActionKind labels are the phone's own words for what
+         the desktop asked to approve. They are never daemon-supplied text; the daemon sends only
+         the enum id, and the phone maps it to one of these resources. -->
+    <string name="action_kind_unspecified">Authentication</string>
+    <string name="action_kind_other">Authentication</string>
+    <string name="action_kind_sudo">Administrator command</string>
+    <string name="action_kind_su">Switch user</string>
+    <string name="action_kind_remote">Remote login</string>
+    <string name="action_kind_login">Login</string>
+    <string name="action_kind_screen_unlock">Unlock screen</string>
+    <string name="action_kind_polkit">Policy prompt</string>
+
     <!-- Pairing Screen -->
     <string name="pairing_title">Device Pairing</string>
     <string name="pairing_connecting">Connecting to device…</string>

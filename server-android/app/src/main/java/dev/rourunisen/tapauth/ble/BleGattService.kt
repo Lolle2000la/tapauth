@@ -1487,6 +1487,8 @@ class BleGattService : Service() {
                 processName = authRequest.processName,
                 commandPreview = authRequest.commandPreview,
                 ttyPresent = authRequest.ttyPresent,
+                actionKind =
+                    dev.rourunisen.tapauth.data.ActionKind.fromWire(authRequest.actionKind),
             ) { approved, challenge, explicitDenial ->
                 // Create and send encrypted grant/denial
                 if (approved && challenge != null) {

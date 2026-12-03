@@ -3,11 +3,14 @@ package dev.rourunisen.tapauth.data
 /**
  * Display strings built from an [AuthRequest] for the notification and both biometric prompts.
  *
- * Every input string here is untrusted: `commandPreview`, `processName` and `pamService` come from
- * the Client's signed-but-peer-chosen context, and `deviceName` is the peer-chosen
- * `client_hostname` from the provision payload, persisted verbatim at pairing time. Each part is
- * therefore re-sanitized with [ContextSanitizer] before it is rendered, so a Client cannot inject
- * terminal escapes, bidi overrides or additional prompt lines.
+ * Every input string here is untrusted except `actionKindLabel`: `commandPreview`, `processName`
+ * and `pamService` come from the Client's signed-but-peer-chosen context, and `deviceName` is the
+ * peer-chosen `client_hostname` from the provision payload, persisted verbatim at pairing time.
+ * Each of those is therefore re-sanitized with [ContextSanitizer] before it is rendered, so a
+ * Client cannot inject terminal escapes, bidi overrides or additional prompt lines.
+ * `actionKindLabel` is the phone's own localizable text for [AuthRequest.actionKind]
+ * ([ActionKind.labelRes]), resolved by the caller against its `Context`; sanitizing it anyway only
+ * keeps the join rules uniform.
  *
  * Pure Kotlin (no Android types) so the strings are reachable from JVM unit tests.
  */
@@ -31,29 +34,36 @@ object AuthContextDisplay {
     /**
      * Secondary context line rendered under the primary `username@hostname` header (§3.3).
      *
+     * Parts appear in a fixed order: [actionKindLabel] first (the phone's own words for what is
+     * being approved), then the Client's `command_preview` when present, then `pam_service`, then
+     * `process_name`. Service and process are always included, not only when the command is missing
+     * — they are exactly the context that says *who* is asking when a command line is absent, and
+     * the command alone never did.
+     *
      * The Client's `command_preview`/`process_name`/`pam_service` are untrusted, so every part is
      * re-sanitized with [ContextSanitizer] here and the assembled line is sanitized again — that
      * bounds the whole line to [CONTEXT_LINE_MAX_BYTES] and re-adds the end ellipsis after the
-     * join.
+     * join. Because that budget is smaller than [PROMPT_CONTEXT_MAX_BYTES], a long command can
+     * truncate service/process out of this one line; they still appear in the prompt, which is
+     * where the room is.
      *
-     * Degradation order: the command preview when present, otherwise `pamService · processName`;
-     * the `tty` indicator is prepended so truncation cannot hide it. Returns "" when the Client
-     * sent no context at all, in which case the caller renders nothing extra.
+     * The `tty` indicator is prepended so truncation cannot hide it. Returns "" only when there is
+     * nothing to show at all (no label and no Client context), in which case the caller renders
+     * nothing extra.
      */
-    fun contextLine(request: AuthRequest): String = contextLine(request, CONTEXT_LINE_MAX_BYTES)
+    fun contextLine(request: AuthRequest, actionKindLabel: String): String =
+        contextLine(request, actionKindLabel, CONTEXT_LINE_MAX_BYTES)
 
-    private fun contextLine(request: AuthRequest, maxBytes: Int): String {
+    private fun contextLine(request: AuthRequest, actionKindLabel: String, maxBytes: Int): String {
+        val kind = ContextSanitizer.sanitize(actionKindLabel, maxBytes)
         val command = ContextSanitizer.sanitize(request.commandPreview, maxBytes)
-        val parts = ArrayList<String>(3)
-        if (command.isNotEmpty()) {
-            parts.add(command)
-        } else {
-            // Degrade to `pamService · processName` when the Client sent no command line.
-            val pamService = ContextSanitizer.sanitize(request.pamService)
-            val processName = ContextSanitizer.sanitize(request.processName)
-            if (pamService.isNotEmpty()) parts.add(pamService)
-            if (processName.isNotEmpty()) parts.add(processName)
-        }
+        val pamService = ContextSanitizer.sanitize(request.pamService)
+        val processName = ContextSanitizer.sanitize(request.processName)
+        val parts = ArrayList<String>(4)
+        if (kind.isNotEmpty()) parts.add(kind)
+        if (command.isNotEmpty()) parts.add(command)
+        if (pamService.isNotEmpty()) parts.add(pamService)
+        if (processName.isNotEmpty()) parts.add(processName)
         if (parts.isEmpty()) return ""
         if (request.ttyPresent) parts.add(0, TTY_TAG)
         return ContextSanitizer.sanitize(parts.joinToString(CONTEXT_SEPARATOR), maxBytes)
@@ -64,14 +74,18 @@ object AuthContextDisplay {
      * device/transport line that was already there. Both the in-app prompt and the
      * notification-launched one render exactly this string, so they cannot drift apart.
      *
+     * The paragraph is the same ordered line as [contextLine] but bounded to
+     * [PROMPT_CONTEXT_MAX_BYTES] instead of [CONTEXT_LINE_MAX_BYTES], so service and process that a
+     * long command pushed out of the notification still show up here.
+     *
      * [AuthRequest.deviceName] is the peer-chosen hostname persisted at pairing time, so it is
      * sanitized (and byte-bounded) here rather than trusted.
      */
-    fun promptDescription(request: AuthRequest): String {
+    fun promptDescription(request: AuthRequest, actionKindLabel: String): String {
         val deviceName = ContextSanitizer.sanitize(request.deviceName, IDENTITY_MAX_BYTES)
         val deviceLine =
             "From device: ${delimitName(deviceName)} via ${request.transportType.displayName}"
-        val contextText = contextLine(request, PROMPT_CONTEXT_MAX_BYTES)
+        val contextText = contextLine(request, actionKindLabel, PROMPT_CONTEXT_MAX_BYTES)
         return if (contextText.isEmpty()) deviceLine else "$contextText\n\n$deviceLine"
     }
 

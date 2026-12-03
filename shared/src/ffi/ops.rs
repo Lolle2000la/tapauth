@@ -158,6 +158,14 @@ pub(crate) struct VerifiedAuthRequest {
     pub(crate) command_preview: String,
     /// Whether the requesting session has a terminal.
     pub(crate) tty_present: bool,
+    /// The raw wire value of `AuthenticationRequest.action_kind`.
+    ///
+    /// Passed through exactly as the peer sent it — an id this build cannot name
+    /// is kept rather than refused — because it is a display hint only and never
+    /// an authorization input: authorization stays `allowed_users` plus the user's
+    /// answer on the phone. Kotlin maps an unknown id to `UNSPECIFIED` at display
+    /// time.
+    pub(crate) action_kind: i32,
 }
 
 /// The provisioning payload of `PairingConfirmClient`, after AEAD decryption.
@@ -371,6 +379,7 @@ pub(crate) fn parse_auth_request_verified(
             process_name: request.process_name,
             command_preview: request.command_preview,
             tty_present: request.tty_present,
+            action_kind: request.action_kind,
         }),
         _ => Err(TapauthError::Security {
             detail: "payload is not an AuthenticationRequest".to_string(),

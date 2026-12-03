@@ -736,8 +736,8 @@ case "${TAPAUTH_E2E_SELFTEST:-}" in
         # built with rp_dump so the lines stay separate lines — `$(...)` strips
         # only the trailing newline, and a fixture that collapsed into one line
         # would satisfy every case below for the wrong reason.
-        RP_SCOPE='D AuthRequestManager: Auth request caller context: pamService=e2e-ctx-race, processName=e2e-ctx-proc-race, commandPreview=/tmp/x pam-auth u 30 t'
-        RP_OTHER_SCOPE='D AuthRequestManager: Auth request caller context: pamService=e2e-ctx-ble, processName=e2e-ctx-proc-ble, commandPreview=/tmp/y pam-auth u 30 t'
+        RP_SCOPE='D AuthRequestManager: Auth request caller context: pamService=e2e-ctx-race, processName=e2e-ctx-proc-race, actionKind=OTHER, commandPreview=/tmp/x pam-auth u 30 t'
+        RP_OTHER_SCOPE='D AuthRequestManager: Auth request caller context: pamService=e2e-ctx-ble, processName=e2e-ctx-proc-ble, actionKind=OTHER, commandPreview=/tmp/y pam-auth u 30 t'
         rp_dump() {
             local line
             for line in "$@"; do printf '%s\n' "$line"; done
@@ -2625,7 +2625,7 @@ sleep 1
 # approved. A daemon-side line only proves a request was *sent*, so every
 # assertion below reads the phone's own line instead:
 #
-#   Auth request caller context: pamService=…, processName=…, commandPreview=…
+#   Auth request caller context: pamService=…, processName=…, actionKind=…, commandPreview=…
 #
 # emitted by AuthRequestManager.submitRequest, the single funnel both transports
 # pass through (AuthenticationService for UDP, BleGattService for BLE), so one
@@ -2891,6 +2891,17 @@ fi
 assert_caller_context_delivered "Phase 2 (UDP)" \
     "$CTX_SERVICE" "$CTX_PROCESS" \
     "${CTX_CLI} pam-auth ${TEST_USER} 20 ${CTX_REQUEST_ID}"
+
+# The action kind is the daemon's own derivation, not something the caller supplies: it
+# classifies the phase's PAM service against the table in tapauthd/src/caller_context.rs
+# and falls back to `Other` for a service it does not name. `${CTX_SERVICE}` is
+# `e2e-ctx-udp`, which is in no row of that table, so `OTHER` is the one value this
+# phase can produce. It is asserted here and nowhere else because the token carries no
+# per-phase value: logcat is cleared before the app start for Phase 2 only (Step 5b), so
+# a repeat of this needle in a later phase would be satisfied by this same line. The
+# token is logged in every build — it is not gated behind BuildConfig.E2E_TESTING like
+# the preview — so the assertion holds whatever variant was installed above.
+assert_phone_logged "actionKind=OTHER" "Phase 2: the phone received the daemon-derived action kind (OTHER for the phase's unknown PAM service)"
 
 # ...and assert the grant came over the transport this phase left enabled.
 # `enable_ble = false` above is only a line in config.toml until a grant arrives

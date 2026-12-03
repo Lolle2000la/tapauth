@@ -165,7 +165,12 @@ class BiometricPromptActivity : FragmentActivity() {
                         "@" +
                         "${ContextSanitizer.sanitize(authRequest.hostname, AuthContextDisplay.IDENTITY_MAX_BYTES)}",
                 )
-                .setDescription(AuthContextDisplay.promptDescription(authRequest))
+                .setDescription(
+                    AuthContextDisplay.promptDescription(
+                        authRequest,
+                        getString(authRequest.actionKind.labelRes()),
+                    ),
+                )
                 .setNegativeButtonText("Deny")
                 .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
                 .setConfirmationRequired(false) // Don't require additional confirmation

@@ -581,6 +581,7 @@ impl AuthSession {
                 command_preview: &self.caller.command_preview,
             },
             self.tty_present,
+            self.caller.action_kind,
         )?;
         let mut wrapper = wrap_auth_request(request);
         // Safety: keypair is Some after health check
@@ -1449,7 +1450,7 @@ impl AuthSession {
 mod tests {
     use super::response_table::{refuse_unrecognised_payload_type, response_row, RESPONSE_ROWS};
     use super::*;
-    use shared::protocol::pb::SignatureAlgorithm;
+    use shared::protocol::pb::{ActionKind, SignatureAlgorithm};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn paired_server(name: &str, keypair: &Ed25519KeyPair, allowed_users: &[&str]) -> PairedServer {
@@ -1786,6 +1787,7 @@ mod tests {
                 pam_service: "sudo".to_string(),
                 process_name: "sudo".to_string(),
                 command_preview: "sudo -i".to_string(),
+                action_kind: ActionKind::Sudo,
             },
             tty_present: true,
             csk_meta: CskMetadata::default(),
@@ -1830,6 +1832,7 @@ mod tests {
             pam_service: "sudo".to_string(),
             process_name: "sudo".to_string(),
             command_preview: "sudo -i".to_string(),
+            action_kind: ActionKind::Sudo,
         }
     }
 

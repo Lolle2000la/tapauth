@@ -35,6 +35,7 @@ use shared::protocol::messages::{
     sanitize_context_string, COMMAND_PREVIEW_MAX_BYTES, PAM_SERVICE_MAX_BYTES,
     PROCESS_NAME_MAX_BYTES,
 };
+use shared::protocol::pb::ActionKind;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -51,6 +52,40 @@ const POLKIT_HELPER_COMM: &str = "polkit-agent-he";
 const POLKIT_SERVICE: &str = "polkit-1";
 /// Suffix the kernel appends to `/proc/<pid>/exe` once the image is unlinked.
 const DELETED_SUFFIX: &str = " (deleted)";
+
+/// The PAM services that log a user in, shown on the phone as [`ActionKind::Login`].
+///
+/// `gdm-password` is deliberately in this set even though GDM also uses it for
+/// unlock: see [`derive_action_kind`].
+const LOGIN_SERVICES: &[&str] = &[
+    "login",
+    "gdm-password",
+    "lightdm",
+    "lightdm-autologin",
+    "sddm",
+    "lxdm",
+    "greetd",
+    "xdm",
+];
+
+/// The PAM services that unlock an already-logged-in session, shown on the phone
+/// as [`ActionKind::ScreenUnlock`].
+///
+/// The same names are also compared against the kernel-derived process name, for
+/// a locker whose PAM service this build does not recognise.
+const LOCKER_SERVICES: &[&str] = &[
+    "kscreenlocker",
+    "hyprlock",
+    "xsecurelock",
+    "swaylock",
+    "i3lock",
+    "gtklock",
+    "physlock",
+    "xfce4-screensaver",
+    "mate-screensaver",
+    "light-locker",
+    "xscreensaver",
+];
 
 /// The kernel's answers about one process, behind a seam.
 ///
@@ -309,6 +344,52 @@ fn split_cmdline(bytes: &[u8]) -> Vec<String> {
         .collect()
 }
 
+/// Derive the display-only [`ActionKind`] for a PAM prompt from the resolved
+/// service and process name.
+///
+/// The rules are first-match-wins, and every rule is a **display heuristic, never
+/// an authorization input**: a local caller can influence the process-name
+/// fallback (`prctl(PR_SET_NAME)`, its own `exe` or `argv[0]`), and the only thing
+/// this value changes is the label the human approving the prompt reads.
+/// Authorization stays with `allowed_users` in the daemon.
+///
+/// The mapping is deliberately coarse in two places:
+///
+/// * `gdm-password` is used for both a login and a screen unlock, and the daemon
+///   cannot tell the two apart: `GDM_SESSION_FOR_REAUTH` lives only in the PAM
+///   module's environment and never reaches the daemon. It therefore lands on
+///   [`ActionKind::Login`], the login case, rather than guessing.
+/// * The real PolKit action id never reaches PAM, so [`ActionKind::Polkit`] is the
+///   finest granularity obtainable — the prompt knows a PolKit authorization is
+///   happening, not which action it is.
+pub(crate) fn derive_action_kind(pam_service: &str, process_name: &str) -> ActionKind {
+    if pam_service == POLKIT_SERVICE {
+        return ActionKind::Polkit;
+    }
+    if pam_service == "sudo" {
+        return ActionKind::Sudo;
+    }
+    if pam_service == "su" {
+        return ActionKind::Su;
+    }
+    if matches!(pam_service, "sshd" | "sshd-session") {
+        return ActionKind::Remote;
+    }
+    if LOGIN_SERVICES.contains(&pam_service) {
+        return ActionKind::Login;
+    }
+    if LOCKER_SERVICES.contains(&pam_service) {
+        return ActionKind::ScreenUnlock;
+    }
+    // A locker whose PAM service this build does not recognise, but whose
+    // kernel-visible process name it does. Still display-only: the process name is
+    // a hint a local caller can influence.
+    if LOCKER_SERVICES.contains(&process_name) {
+        return ActionKind::ScreenUnlock;
+    }
+    ActionKind::Other
+}
+
 /// Sanitized, display-only context describing the caller as the phone shows it.
 ///
 /// A hint for the human approving the prompt, never an authorization input: the
@@ -322,6 +403,13 @@ pub struct CallerContext {
     pub process_name: String,
     /// The caller's argv, joined by single spaces, from the kernel `cmdline` only.
     pub command_preview: String,
+    /// What kind of action this prompt is approving, as a **display hint only**.
+    ///
+    /// This must never gate an authorization decision: who may authenticate whom
+    /// is decided by `allowed_users` in the daemon, never by what kind of action
+    /// the prompt claims to be. It is derived by [`derive_action_kind`] from the
+    /// resolved PAM service and process name.
+    pub action_kind: ActionKind,
 }
 
 impl CallerContext {
@@ -381,10 +469,19 @@ impl CallerContext {
             identity.command_preview
         };
 
+        let pam_service = sanitize_context_string(pam_service, PAM_SERVICE_MAX_BYTES);
+        let process_name = sanitize_context_string(&process_name, PROCESS_NAME_MAX_BYTES);
+        let command_preview = sanitize_context_string(&command_preview, COMMAND_PREVIEW_MAX_BYTES);
+
+        // A display hint only, derived from what will actually be shown; see
+        // `derive_action_kind`. It never feeds an authorization decision.
+        let action_kind = derive_action_kind(&pam_service, &process_name);
+
         Self {
-            pam_service: sanitize_context_string(pam_service, PAM_SERVICE_MAX_BYTES),
-            process_name: sanitize_context_string(&process_name, PROCESS_NAME_MAX_BYTES),
-            command_preview: sanitize_context_string(&command_preview, COMMAND_PREVIEW_MAX_BYTES),
+            pam_service,
+            process_name,
+            command_preview,
+            action_kind,
         }
     }
 }
@@ -1130,5 +1227,100 @@ mod tests {
             ctx.command_preview, "sudo rm -rf /srv",
             "the argv must not be dropped for a caller that is not the helper"
         );
+    }
+
+    /// Every service in the derivation table maps to the kind the phone labels the
+    /// prompt with, and an unknown one falls back to `Other`.
+    ///
+    /// The defect this catches: a rule that is missing, out of order, or dropped
+    /// from the service lists — e.g. `su` shadowed by `sudo`, `sshd-session`
+    /// forgotten, or a locker silently classified as `Other` — all of which would
+    /// label the prompt with the wrong action.
+    #[test]
+    fn derivation_table_maps_each_service_to_its_action_kind() {
+        let cases: &[(&str, ActionKind)] = &[
+            ("polkit-1", ActionKind::Polkit),
+            ("sudo", ActionKind::Sudo),
+            ("su", ActionKind::Su),
+            ("sshd", ActionKind::Remote),
+            ("sshd-session", ActionKind::Remote),
+            ("login", ActionKind::Login),
+            // Deliberate: GDM uses `gdm-password` for both a login and a screen
+            // unlock and the daemon cannot tell them apart (the reauth marker
+            // never leaves the PAM module's environment), so it lands on Login.
+            ("gdm-password", ActionKind::Login),
+            ("lightdm", ActionKind::Login),
+            ("lightdm-autologin", ActionKind::Login),
+            ("sddm", ActionKind::Login),
+            ("lxdm", ActionKind::Login),
+            ("greetd", ActionKind::Login),
+            ("xdm", ActionKind::Login),
+            ("kscreenlocker", ActionKind::ScreenUnlock),
+            ("hyprlock", ActionKind::ScreenUnlock),
+            ("xsecurelock", ActionKind::ScreenUnlock),
+            ("swaylock", ActionKind::ScreenUnlock),
+            ("i3lock", ActionKind::ScreenUnlock),
+            ("gtklock", ActionKind::ScreenUnlock),
+            ("physlock", ActionKind::ScreenUnlock),
+            ("xfce4-screensaver", ActionKind::ScreenUnlock),
+            ("mate-screensaver", ActionKind::ScreenUnlock),
+            ("light-locker", ActionKind::ScreenUnlock),
+            ("xscreensaver", ActionKind::ScreenUnlock),
+            ("some-unknown-service", ActionKind::Other),
+        ];
+
+        for (service, expected) in cases {
+            assert_eq!(
+                derive_action_kind(service, ""),
+                *expected,
+                "service {service:?} must derive {expected:?}"
+            );
+        }
+    }
+
+    /// The PolKit override survives full resolution, not just the pure function: a
+    /// caller the kernel names `polkit-agent-helper-1` is shown as `polkit-1` and
+    /// the prompt is labelled `Polkit`, even though the request claims `sudo`.
+    ///
+    /// The defect this catches: deriving the kind from the request's self-reported
+    /// `pam_service` before applying the kernel-visible helper override, which
+    /// mislabels the helper's prompt as the request's claimed service (e.g. `sudo`).
+    #[test]
+    fn the_polkit_override_reaches_the_resolved_action_kind() {
+        let proc = FakeProc::default().with_cmdline(&["polkit-agent-helper-1", "polkit-1", "luca"]);
+        let (ctx, _) = resolve_captured(&proc, 20_010, &request("sudo", "spoofed"));
+
+        assert_eq!(
+            ctx.pam_service, POLKIT_SERVICE,
+            "the resolved service is the override"
+        );
+        assert_eq!(ctx.action_kind, ActionKind::Polkit);
+    }
+
+    /// A non-helper caller that reports `pam_service = "polkit-1"` selects the
+    /// `Polkit` label. The service is self-reported, and the kind is a display
+    /// hint — not a kernel attribution or an authorization guarantee. Only the
+    /// kernel-visible helper identity overrides the service; it does not
+    /// authenticate a claimed one.
+    #[test]
+    fn a_reported_polkit_service_selects_the_label_without_kernel_evidence() {
+        let proc = FakeProc::default().with_cmdline(&["not-the-helper"]);
+        let (ctx, _) = resolve_captured(&proc, 20_012, &request("polkit-1", "spoofed"));
+        assert_eq!(ctx.action_kind, ActionKind::Polkit);
+    }
+
+    /// An unrecognised PAM service whose kernel process name is a known locker is
+    /// still labelled a screen unlock.
+    ///
+    /// The defect this catches: a derivation that consults only the service name,
+    /// leaving a locker that reports a generic service (or a service this build
+    /// does not know) labelled `Other`.
+    #[test]
+    fn an_unknown_service_falls_back_to_the_locker_process_name() {
+        let proc = FakeProc::default().with_cmdline(&["hyprlock", "-v"]);
+        let (ctx, _) = resolve_captured(&proc, 20_011, &request("mystery-greeter", "spoofed"));
+
+        assert_eq!(ctx.process_name, "hyprlock");
+        assert_eq!(ctx.action_kind, ActionKind::ScreenUnlock);
     }
 }
