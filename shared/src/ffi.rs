@@ -145,6 +145,15 @@ pub struct ParsedAuthRequest {
     pub command_preview: String,
     /// Whether the requesting session has a terminal.
     pub tty_present: bool,
+    /// The raw wire value of the request's `action_kind` display hint.
+    ///
+    /// This is the peer's value passed through verbatim, not a decoded
+    /// [`ActionKind`](crate::protocol::pb::ActionKind): an id this build does not
+    /// name (a newer Client) is **not** a decode or FFI error, and it is not
+    /// clamped here either — Kotlin maps an unknown id to `UNSPECIFIED` at display
+    /// time (`ActionKind.fromWire`). It is never an authorization input: only
+    /// `allowed_users` and the user's answer on the phone decide.
+    pub action_kind: i32,
 }
 
 /// The provisioning payload of `PairingConfirmClient`, after AEAD decryption.
@@ -215,6 +224,7 @@ impl From<VerifiedAuthRequest> for ParsedAuthRequest {
             process_name: verified.process_name,
             command_preview: verified.command_preview,
             tty_present: verified.tty_present,
+            action_kind: verified.action_kind,
         }
     }
 }
@@ -1311,7 +1321,7 @@ mod tests {
             process_name: "sudo".to_string(),
             command_preview: "apt  upgrade".to_string(),
             tty_present: true,
-            action_kind: ActionKind::Unspecified as i32,
+            action_kind: ActionKind::Polkit as i32,
         };
         let bytes = signed_request(&keypair, request);
 
@@ -1331,6 +1341,31 @@ mod tests {
         // Verbatim as signed: no second sanitization pass collapses the double space.
         assert_eq!(parsed.command_preview, "apt  upgrade");
         assert!(parsed.tty_present);
+        assert_eq!(parsed.action_kind, ActionKind::Polkit as i32);
+    }
+
+    /// An `action_kind` id this build cannot name crosses the FFI unchanged instead
+    /// of failing the parse or being clamped to `UNSPECIFIED`.
+    /// The defect this catches: routing the display hint through
+    /// `ActionKind::try_from`, which would turn a newer Client's request into a
+    /// decode/security error (the phone stops prompting), or defaulting it to `0`,
+    /// which would silently drop a kind the phone could have shown.
+    #[test]
+    fn parse_auth_request_keeps_an_unknown_action_kind_verbatim() {
+        let keypair = Ed25519KeyPair::generate().unwrap();
+        let mut request = context_request([0x52; 32]);
+        // Not a tag any shipped ActionKind names, and not the absent-field default.
+        request.action_kind = 99;
+        let bytes = signed_request(&keypair, request);
+
+        let parsed = parse_and_verify_auth_request(
+            bytes,
+            keypair.verifying_key_bytes().to_vec(),
+            2,
+            ED25519,
+        )
+        .unwrap();
+        assert_eq!(parsed.action_kind, 99);
     }
 
     /// A timestamp that does not fit the Kotlin `Long` is an argument failure, while

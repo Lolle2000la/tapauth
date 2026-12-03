@@ -919,6 +919,8 @@ class AuthenticationService : Service() {
                 processName = authRequest.processName,
                 commandPreview = authRequest.commandPreview,
                 ttyPresent = authRequest.ttyPresent,
+                actionKind =
+                    dev.rourunisen.tapauth.data.ActionKind.fromWire(authRequest.actionKind),
             ) { approved, challenge, explicitDenial ->
                 // Step 6: Create and send authentication grant
                 if (approved && challenge != null) {

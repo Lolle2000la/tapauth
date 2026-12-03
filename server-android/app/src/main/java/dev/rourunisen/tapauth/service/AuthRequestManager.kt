@@ -12,6 +12,7 @@ import androidx.core.app.NotificationManagerCompat
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.lifecycleScope
 import dev.rourunisen.tapauth.TapAuthApplication
+import dev.rourunisen.tapauth.data.ActionKind
 import dev.rourunisen.tapauth.data.AuthContextDisplay
 import dev.rourunisen.tapauth.data.AuthRequest
 import dev.rourunisen.tapauth.data.ContextSanitizer
@@ -110,6 +111,7 @@ class AuthRequestManager private constructor() {
         processName: String = "",
         commandPreview: String = "",
         ttyPresent: Boolean = false,
+        actionKind: ActionKind = ActionKind.UNSPECIFIED,
         callback: (approved: Boolean, challenge: ByteArray?, explicitDenial: Boolean) -> Unit,
     ): String {
         // Derive stable notification ID from challenge bytes (SHA-256 -> first 4 bytes -> int)
@@ -131,6 +133,7 @@ class AuthRequestManager private constructor() {
                 processName = processName,
                 commandPreview = commandPreview,
                 ttyPresent = ttyPresent,
+                actionKind = actionKind,
             )
 
         // The protocol-v2 caller context, as the desktop sent it: the renderers

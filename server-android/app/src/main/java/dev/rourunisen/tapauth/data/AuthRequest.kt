@@ -24,6 +24,7 @@ data class AuthRequest(
     val processName: String = "",
     val commandPreview: String = "",
     val ttyPresent: Boolean = false,
+    val actionKind: ActionKind = ActionKind.UNSPECIFIED,
 ) : Parcelable {
     override fun equals(other: Any?): Boolean {
         if (this == other) return true
@@ -43,6 +44,7 @@ data class AuthRequest(
         if (processName != other.processName) return false
         if (commandPreview != other.commandPreview) return false
         if (ttyPresent != other.ttyPresent) return false
+        if (actionKind != other.actionKind) return false
 
         return true
     }
@@ -60,6 +62,7 @@ data class AuthRequest(
         result = 31 * result + processName.hashCode()
         result = 31 * result + commandPreview.hashCode()
         result = 31 * result + ttyPresent.hashCode()
+        result = 31 * result + actionKind.hashCode()
         return result
     }
 }
@@ -67,4 +70,30 @@ data class AuthRequest(
 enum class TransportType(val displayName: String) {
     UDP("Local Network"),
     BLE("Bluetooth"),
+}
+
+/**
+ * The kind of action a request is asking to approve, as the desktop derived it.
+ *
+ * A display hint only, carried verbatim from the wire's `action_kind` field: it must never gate an
+ * authorization decision, which stays `allowed_users` plus the user's answer on the phone, and it
+ * is no more trusted than [AuthRequest.commandPreview]. [fromWire] tolerates an id this build does
+ * not name, so a newer Client's request is shown as "unspecified" rather than failing to decode or
+ * rendering a blank prompt.
+ */
+enum class ActionKind(val wireCode: Int) {
+    UNSPECIFIED(0),
+    OTHER(1),
+    SUDO(2),
+    SU(3),
+    REMOTE(4),
+    LOGIN(5),
+    SCREEN_UNLOCK(6),
+    POLKIT(7);
+
+    companion object {
+        /** Unknown/absent ids map to UNSPECIFIED; never throw, never return null. */
+        fun fromWire(code: Int): ActionKind =
+            entries.firstOrNull { it.wireCode == code } ?: UNSPECIFIED
+    }
 }
