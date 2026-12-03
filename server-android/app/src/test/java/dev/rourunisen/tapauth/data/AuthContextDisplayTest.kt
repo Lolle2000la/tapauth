@@ -89,10 +89,10 @@ class AuthContextDisplayTest {
                     commandPreview = "",
                     actionKind = ActionKind.POLKIT,
                 ),
-                "System policy prompt",
+                "Policy prompt",
             )
 
-        assertEquals("System policy prompt · polkit-1 · polkit-agent-helper-1", line)
+        assertEquals("Policy prompt · polkit-1 · polkit-agent-helper-1", line)
     }
 
     @Test

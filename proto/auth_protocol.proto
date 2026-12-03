@@ -54,8 +54,9 @@ enum PayloadType {
 // service and process so the phone can label the prompt ("sudo", "screen
 // unlock", ...). It must NEVER gate an authorization decision: authorization
 // stays `allowed_users` (plus the user's own answer on the phone), and the kind
-// is no more trusted than the command preview, which is already
-// caller-controllable display text.
+// is no more trusted than the `pam_service` it is derived from: for a
+// non-helper caller that service is self-reported, and the kernel-visible helper
+// check does not authenticate a claimed service.
 //
 // UNKNOWN-VALUE POLICY, deliberately different from SymmetricAlgorithm /
 // HashAlgorithm (where an unknown id is REFUSED): `action_kind` is a display

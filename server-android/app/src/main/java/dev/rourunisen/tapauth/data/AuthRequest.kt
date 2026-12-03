@@ -7,9 +7,11 @@ import kotlinx.parcelize.Parcelize
 /**
  * Represents an authentication request that needs biometric approval
  *
- * The caller-context fields (including `actionKind`) carry the Client's signed caller context
- * (protocol v2: `pam_service`, `process_name`, `command_preview`, `tty_present`, `action_kind`).
- * They are untrusted input: render them only after [ContextSanitizer.sanitize], never raw.
+ * The caller-context fields carry the Client's signed caller context (protocol v2: `pam_service`,
+ * `process_name`, `command_preview`, `tty_present`, `action_kind`). The `pamService`, `processName`
+ * and `commandPreview` strings are untrusted input: render them only after
+ * [ContextSanitizer.sanitize], never raw. `ttyPresent` is a boolean, and `actionKind` is an enum
+ * whose label comes from a phone-local resource, not the daemon; unknown ids map to `UNSPECIFIED`.
  */
 @Parcelize
 data class AuthRequest(

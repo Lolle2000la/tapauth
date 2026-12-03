@@ -359,7 +359,8 @@ pub struct ContextFields<'a> {
 ///
 /// `action_kind` is a **display hint only**, derived by the daemon. It must never
 /// gate an authorization decision (authorization stays `allowed_users`) and is no
-/// more trusted than the caller-controllable `command_preview`. It is set verbatim
+/// more trusted than the `pam_service` it is derived from (self-reported for a
+/// non-helper caller). It is set verbatim
 /// as the wire value, so unknown ids are preserved rather than refused; see
 /// [`action_kind_from_wire`] for the display-side mapping.
 pub fn create_auth_request_with_context(
