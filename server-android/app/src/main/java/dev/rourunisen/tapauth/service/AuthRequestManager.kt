@@ -140,9 +140,10 @@ class AuthRequestManager private constructor() {
         // (AuthContextDisplay) sanitize separately, and this line is what
         // scripts/test-e2e.sh asserts on. It lives here because submitRequest is the one
         // place both transports funnel through (AuthenticationService for UDP,
-        // BleGattService for BLE), and because nothing else on the phone carries all three
-        // values: the prompt shows the command preview *instead of* service/process, and the
-        // BLE receipt line logs none of the three (only username/hostname/ttyPresent).
+        // BleGattService for BLE), and because nothing else on the phone carries all
+        // four values: the prompt's secondary line shows the action kind, the command
+        // preview, the service and the process, and the BLE receipt line logs none of
+        // them (only username/hostname/ttyPresent).
         //
         // The preview's *content* is logged only by the `e2e` build variant, via
         // BuildConfig.E2E_TESTING (app/build.gradle.kts decides it: false for release and
@@ -173,6 +174,7 @@ class AuthRequestManager private constructor() {
             callerContextLogLine(
                 authRequest.pamService,
                 authRequest.processName,
+                authRequest.actionKind.name,
                 authRequest.commandPreview,
                 dev.rourunisen.tapauth.BuildConfig.E2E_TESTING,
             ),
@@ -883,6 +885,11 @@ private fun previewFact(commandPreview: String): String =
 /**
  * Build the `Auth request caller context:` line [AuthRequestManager.submitRequest] logs.
  *
+ * The tokens are, in order, `pamService=`, `processName=`, `actionKind=` and `commandPreview=`.
+ * `actionKind` is the daemon-derived display hint, passed as `AuthRequest.actionKind.name`
+ * (`OTHER`, `SUDO`, …); unlike the preview it is not caller text and carries nothing sensitive, so
+ * every build logs it and the E2E suite can assert it.
+ *
  * [includeCommandPreview] is `BuildConfig.E2E_TESTING` at the call site, and it gates the preview
  * *content* only: the preview is the desktop process's own argv, which carries `-p <password>`,
  * `--token` and `Authorization` headers in ordinary use, and `Log.d` survives into release builds,
@@ -902,9 +909,11 @@ private fun previewFact(commandPreview: String): String =
 internal fun callerContextLogLine(
     pamService: String,
     processName: String,
+    actionKind: String,
     commandPreview: String,
     includeCommandPreview: Boolean,
 ): String =
     "Auth request caller context: pamService=${scrubLogValue(pamService)}, " +
-        "processName=${scrubLogValue(processName)}, commandPreview=" +
+        "processName=${scrubLogValue(processName)}, " +
+        "actionKind=${scrubLogValue(actionKind)}, commandPreview=" +
         if (includeCommandPreview) scrubLogValue(commandPreview) else previewFact(commandPreview)
