@@ -306,7 +306,20 @@ pub fn create_auth_request_with_challenge(
             command_preview: "",
         },
         false,
+        ActionKind::Unspecified,
     )
+}
+
+/// Map a wire `ActionKind` value to a display kind.
+///
+/// Unlike the algorithm enums, an unknown `action_kind` id is **not** an error:
+/// this field is a display hint, so a newer Client talking to an older phone must
+/// not fail. An id this build cannot name — and an absent field, which prost
+/// decodes as `0` — maps to [`ActionKind::Unspecified`], so the prompt falls back
+/// to a neutral label rather than an error or a blank. Do not "correct" this to
+/// refuse unknown ids to match `SymmetricAlgorithm` / `HashAlgorithm`.
+pub fn action_kind_from_wire(value: i32) -> ActionKind {
+    ActionKind::try_from(value).unwrap_or(ActionKind::Unspecified)
 }
 
 /// The five caller-context strings an [`AuthenticationRequest`] carries, named.
@@ -336,12 +349,19 @@ pub struct ContextFields<'a> {
 /// long hostname is only display text.
 ///
 /// The five bounded values arrive as [`ContextFields`], so their order cannot be
-/// transposed: the function takes the challenge, the fields and `tty_present`, and
-/// nothing else.
+/// transposed: the function takes the challenge, the fields, `tty_present`,
+/// `action_kind`, and nothing else.
+///
+/// `action_kind` is a **display hint only**, derived by the daemon. It must never
+/// gate an authorization decision (authorization stays `allowed_users`) and is no
+/// more trusted than the caller-controllable `command_preview`. It is set verbatim
+/// as the wire value, so unknown ids are preserved rather than refused; see
+/// [`action_kind_from_wire`] for the display-side mapping.
 pub fn create_auth_request_with_context(
     challenge: &[u8],
     fields: ContextFields<'_>,
     tty_present: bool,
+    action_kind: ActionKind,
 ) -> Result<AuthenticationRequest, ProtocolError> {
     if challenge.len() != 32 {
         return Err(ProtocolError::InvalidMessageFormat);
@@ -372,6 +392,7 @@ pub fn create_auth_request_with_context(
         process_name,
         command_preview,
         tty_present,
+        action_kind: action_kind as i32,
     })
 }
 
@@ -433,6 +454,7 @@ mod tests {
             process_name: "sudo".to_string(),
             command_preview: "apt upgrade".to_string(),
             tty_present: true,
+            action_kind: ActionKind::Unspecified as i32,
         }
     }
 
@@ -848,6 +870,7 @@ mod tests {
                 command_preview: &long_preview,
             },
             true,
+            ActionKind::Unspecified,
         )
         .unwrap();
 
@@ -889,6 +912,9 @@ mod tests {
             process_name,
             command_preview,
             tty_present: _,
+            // The enum is a display hint, not a bounded string: it has no row in
+            // the table and must not gain one.
+            action_kind: _,
         } = sample_request();
         let bounded_fields = [
             username,
@@ -991,6 +1017,7 @@ mod tests {
                     command_preview: "apt",
                 },
                 false,
+                ActionKind::Unspecified,
             ),
             ContextField::Hostname => create_auth_request_with_context(
                 &challenge,
@@ -1002,6 +1029,7 @@ mod tests {
                     command_preview: "apt",
                 },
                 false,
+                ActionKind::Unspecified,
             ),
             ContextField::PamService => create_auth_request_with_context(
                 &challenge,
@@ -1013,6 +1041,7 @@ mod tests {
                     command_preview: "apt",
                 },
                 false,
+                ActionKind::Unspecified,
             ),
             ContextField::ProcessName => create_auth_request_with_context(
                 &challenge,
@@ -1024,6 +1053,7 @@ mod tests {
                     command_preview: "apt",
                 },
                 false,
+                ActionKind::Unspecified,
             ),
             ContextField::CommandPreview => create_auth_request_with_context(
                 &challenge,
@@ -1035,6 +1065,7 @@ mod tests {
                     command_preview: value,
                 },
                 false,
+                ActionKind::Unspecified,
             ),
         }
     }
@@ -1122,6 +1153,7 @@ mod tests {
                     command_preview: "",
                 },
                 false,
+                ActionKind::Unspecified,
             ),
             Err(ProtocolError::InvalidMessageFormat)
         ));
@@ -1162,6 +1194,7 @@ mod tests {
                 command_preview: &"c".repeat(COMMAND_PREVIEW_MAX_BYTES),
             },
             true,
+            ActionKind::Unspecified,
         )
         .unwrap();
         assert!(request.hostname.len() <= HOSTNAME_MAX_BYTES);
@@ -1189,6 +1222,174 @@ mod tests {
         assert!(
             measured <= crate::models::ble::MAX_GATT_PAYLOAD_BYTES,
             "an over-long hostname must not push the packet past the GATT budget: {measured}"
+        );
+    }
+
+    /// The `AuthenticationRequest` shape before field 9 (`action_kind`) existed:
+    /// exactly fields 1-8 with the same tags and types. It is the "old phone" in the
+    /// forward-compatibility tests below.
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct LegacyAuthRequest {
+        #[prost(bytes = "vec", tag = "1")]
+        challenge: Vec<u8>,
+        #[prost(string, tag = "2")]
+        username: String,
+        #[prost(string, tag = "3")]
+        hostname: String,
+        #[prost(uint64, tag = "4")]
+        timestamp_unix_seconds: u64,
+        #[prost(string, tag = "5")]
+        pam_service: String,
+        #[prost(string, tag = "6")]
+        process_name: String,
+        #[prost(string, tag = "7")]
+        command_preview: String,
+        #[prost(bool, tag = "8")]
+        tty_present: bool,
+    }
+
+    /// An old decoder (fields 1-8 only) must decode a request that carries the
+    /// additive field 9 without error and keep the fields it knows.
+    ///
+    /// The defect this catches: field 9 written with a wire type an older decoder
+    /// rejects, or the new field stealing a tag an old peer already uses — which
+    /// would make every newer-Client request undecodable on an un-updated phone.
+    #[test]
+    fn old_decoder_ignores_action_kind_field() {
+        let challenge = vec![0x7Bu8; 32];
+        let request = AuthenticationRequest {
+            challenge: challenge.clone(),
+            username: "luca".to_string(),
+            hostname: "thinkpad".to_string(),
+            timestamp_unix_seconds: 1_700_000_555,
+            pam_service: "sudo".to_string(),
+            process_name: "sudo".to_string(),
+            command_preview: "apt upgrade".to_string(),
+            tty_present: true,
+            action_kind: ActionKind::Polkit as i32,
+        };
+
+        let wire = request.encode_to_vec();
+        let legacy = LegacyAuthRequest::decode(wire.as_slice())
+            .expect("an old decoder must decode a request carrying field 9");
+        assert_eq!(legacy.challenge, challenge);
+        assert_eq!(legacy.username, "luca");
+        assert_eq!(legacy.hostname, "thinkpad");
+        assert_eq!(legacy.timestamp_unix_seconds, 1_700_000_555);
+        assert_eq!(legacy.pam_service, "sudo");
+        assert_eq!(legacy.process_name, "sudo");
+        assert_eq!(legacy.command_preview, "apt upgrade");
+        assert!(legacy.tty_present);
+    }
+
+    /// A request from an old Client (no field 9) must decode on a new build with the
+    /// display kind defaulted to `UNSPECIFIED` (0).
+    ///
+    /// The defect this catches: making `action_kind` required, so an old peer's
+    /// request is refused instead of shown with the neutral label.
+    #[test]
+    fn new_decoder_defaults_absent_action_kind_to_unspecified() {
+        let legacy = LegacyAuthRequest {
+            challenge: vec![0x11u8; 32],
+            username: "user".to_string(),
+            hostname: "host".to_string(),
+            timestamp_unix_seconds: 1_700_000_000,
+            pam_service: "sudo".to_string(),
+            process_name: "sudo".to_string(),
+            command_preview: "apt upgrade".to_string(),
+            tty_present: true,
+        };
+
+        let wire = legacy.encode_to_vec();
+        let request = AuthenticationRequest::decode(wire.as_slice())
+            .expect("a request without field 9 must decode");
+        assert_eq!(request.action_kind, ActionKind::Unspecified as i32);
+        assert_eq!(
+            action_kind_from_wire(request.action_kind),
+            ActionKind::Unspecified
+        );
+        assert_eq!(request.username, "user");
+        assert_eq!(request.pam_service, "sudo");
+    }
+
+    /// An `action_kind` id this build does not name is preserved on decode, not
+    /// refused, and maps to `UNSPECIFIED` only at display time.
+    ///
+    /// The defect this catches: someone "correcting" `action_kind` to refuse unknown
+    /// ids like the algorithm enums, which would make a newer Client's request fail
+    /// to decode on every older phone — the exact forward-compat break the comment on
+    /// `ActionKind` forbids.
+    #[test]
+    fn unknown_action_kind_is_preserved_not_refused() {
+        let request = AuthenticationRequest {
+            action_kind: 99,
+            ..sample_request()
+        };
+
+        let wire = request.encode_to_vec();
+        let decoded = AuthenticationRequest::decode(wire.as_slice())
+            .expect("an unknown action_kind id must not fail decoding");
+        assert_eq!(decoded.action_kind, 99);
+        assert_eq!(
+            action_kind_from_wire(99),
+            ActionKind::Unspecified,
+            "an unknown id must display as UNSPECIFIED, never as an error"
+        );
+        // A known id maps through unchanged, so the mapping is not a blanket default.
+        assert_eq!(
+            action_kind_from_wire(ActionKind::Polkit as i32),
+            ActionKind::Polkit
+        );
+    }
+
+    /// The worst-case BLE payload with `action_kind` set must still fit one GATT
+    /// attribute.
+    ///
+    /// Every bounded field is at its cap and `action_kind` is a real (non-default)
+    /// value, which is the largest the enum can add to the wire. This wraps, signs and
+    /// encrypts exactly as production does and measures the serialized `EncryptedPacket`.
+    ///
+    /// The defect this catches: field 9 pushing the worst-case request past
+    /// `MAX_GATT_PAYLOAD_BYTES`, so a maximal request is silently undeliverable over BLE.
+    #[test]
+    fn worst_case_request_with_action_kind_fits_ble_gatt_budget() {
+        let request = create_auth_request_with_context(
+            &[0x5Au8; 32],
+            ContextFields {
+                username: &"u".repeat(USERNAME_MAX_BYTES),
+                hostname: &"h".repeat(HOSTNAME_MAX_BYTES),
+                pam_service: &"p".repeat(PAM_SERVICE_MAX_BYTES),
+                process_name: &"n".repeat(PROCESS_NAME_MAX_BYTES),
+                command_preview: &"c".repeat(COMMAND_PREVIEW_MAX_BYTES),
+            },
+            true,
+            ActionKind::Polkit,
+        )
+        .unwrap();
+        assert_eq!(request.action_kind, ActionKind::Polkit as i32);
+
+        let keypair = Ed25519KeyPair::generate().unwrap();
+        let csk = crate::crypto::ClientSymmetricKey::generate().unwrap();
+        let mut wrapper = crate::protocol::packet::wrap_auth_request(request);
+        sign_wrapper_message(&mut wrapper, &keypair).unwrap();
+        let packet = crate::protocol::packet::create_encrypted_packet_with_csk_nonce(
+            &csk,
+            SymmetricAlgorithm::Aes256Gcm,
+            HashAlgorithm::Sha256,
+            &wrapper,
+        )
+        .unwrap();
+        let measured = packet.encode_to_vec().len();
+        eprintln!(
+            "worst-case EncryptedPacket with action_kind = {measured} bytes \
+             (BLE GATT budget {})",
+            crate::models::ble::MAX_GATT_PAYLOAD_BYTES
+        );
+        assert!(
+            measured <= crate::models::ble::MAX_GATT_PAYLOAD_BYTES,
+            "worst-case EncryptedPacket with action_kind is {measured} bytes, \
+             BLE GATT budget is {}",
+            crate::models::ble::MAX_GATT_PAYLOAD_BYTES
         );
     }
 

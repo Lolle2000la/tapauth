@@ -958,7 +958,7 @@ mod tests {
         PinnedAlgorithms, PAIRING_SESSION_ID_LEN,
     };
     use crate::protocol::pb::{
-        pairing_packet, AuthenticationCancel, AuthenticationRequest, EncryptedPacket,
+        pairing_packet, ActionKind, AuthenticationCancel, AuthenticationRequest, EncryptedPacket,
         GrantConfirmation, HashAlgorithm, PairingAbort, PairingAbortReason, PairingKeepalive,
         PairingPacket, PayloadType, SignatureAlgorithm, SymmetricAlgorithm, WrapperMessage,
     };
@@ -983,6 +983,7 @@ mod tests {
                 command_preview: "apt upgrade",
             },
             true,
+            ActionKind::Unspecified,
         )
         .unwrap()
     }
@@ -1310,6 +1311,7 @@ mod tests {
             process_name: "sudo".to_string(),
             command_preview: "apt  upgrade".to_string(),
             tty_present: true,
+            action_kind: ActionKind::Unspecified as i32,
         };
         let bytes = signed_request(&keypair, request);
 

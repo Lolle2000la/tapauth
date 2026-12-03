@@ -11,7 +11,7 @@ use shared::{
     protocol::{
         messages::*,
         packet::*,
-        pb::{EncryptedPacket, PayloadType, WrapperMessage},
+        pb::{ActionKind, EncryptedPacket, PayloadType, WrapperMessage},
         ProtocolError,
     },
 };
@@ -581,6 +581,9 @@ impl AuthSession {
                 command_preview: &self.caller.command_preview,
             },
             self.tty_present,
+            // The ActionKind is a display hint derived in a later package; until
+            // then every request reports UNSPECIFIED.
+            ActionKind::Unspecified,
         )?;
         let mut wrapper = wrap_auth_request(request);
         // Safety: keypair is Some after health check

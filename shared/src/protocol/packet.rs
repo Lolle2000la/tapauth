@@ -454,6 +454,7 @@ mod tests {
                 command_preview: &command_preview,
             },
             true,
+            ActionKind::Unspecified,
         )
         .unwrap();
         assert_eq!(request.username.len(), 32);
