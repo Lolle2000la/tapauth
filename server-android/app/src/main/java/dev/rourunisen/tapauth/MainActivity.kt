@@ -297,8 +297,14 @@ class MainActivity : FragmentActivity() {
                         "${ContextSanitizer.sanitize(authRequest.hostname, AuthContextDisplay.IDENTITY_MAX_BYTES)}",
                 )
                 // Same sanitized context paragraph + device/transport line as the
-                // notification-launched prompt (AuthContextDisplay.promptDescription).
-                .setDescription(AuthContextDisplay.promptDescription(authRequest))
+                // notification-launched prompt (AuthContextDisplay.promptDescription), including
+                // the action kind in the phone's own words.
+                .setDescription(
+                    AuthContextDisplay.promptDescription(
+                        authRequest,
+                        getString(authRequest.actionKind.labelRes()),
+                    ),
+                )
                 .setNegativeButtonText("Deny")
                 .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
                 .build()

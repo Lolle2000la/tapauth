@@ -1,6 +1,7 @@
 package dev.rourunisen.tapauth.data
 
 import android.os.Parcelable
+import dev.rourunisen.tapauth.R
 import kotlinx.parcelize.Parcelize
 
 /**
@@ -90,6 +91,26 @@ enum class ActionKind(val wireCode: Int) {
     LOGIN(5),
     SCREEN_UNLOCK(6),
     POLKIT(7);
+
+    /**
+     * The phone's own, localizable words for this kind, resolved by the caller against its
+     * `Context`.
+     *
+     * Only the id crosses this seam: the daemon never supplies label text, so the prompt in a
+     * translated build is translated. Resolving here rather than in a UI file keeps the mapping a
+     * pure JVM unit test, since `R` constants are plain ints.
+     */
+    fun labelRes(): Int =
+        when (this) {
+            UNSPECIFIED -> R.string.action_kind_unspecified
+            OTHER -> R.string.action_kind_other
+            SUDO -> R.string.action_kind_sudo
+            SU -> R.string.action_kind_su
+            REMOTE -> R.string.action_kind_remote
+            LOGIN -> R.string.action_kind_login
+            SCREEN_UNLOCK -> R.string.action_kind_screen_unlock
+            POLKIT -> R.string.action_kind_polkit
+        }
 
     companion object {
         /** Unknown/absent ids map to UNSPECIFIED; never throw, never return null. */

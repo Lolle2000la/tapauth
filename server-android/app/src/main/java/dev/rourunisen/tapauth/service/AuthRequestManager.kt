@@ -314,8 +314,13 @@ class AuthRequestManager private constructor() {
                 )
 
             // §3.3: the primary header stays `username@hostname`; the secondary line below it is
-            // the re-sanitized caller context, capped at two lines with an end ellipsis.
-            val secondaryLine = AuthContextDisplay.contextLine(authRequest)
+            // the re-sanitized caller context, capped at two lines with an end ellipsis. The action
+            // kind leads it, in the phone's own words (a local string resource, never peer text).
+            val secondaryLine =
+                AuthContextDisplay.contextLine(
+                    authRequest,
+                    context.getString(authRequest.actionKind.labelRes()),
+                )
             // The identity strings are peer-chosen (`client_hostname` comes from the provision
             // payload), so the header is sanitized too rather than rendered verbatim.
             val displayUsername =
