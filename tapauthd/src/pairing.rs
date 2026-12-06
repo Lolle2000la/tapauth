@@ -1910,6 +1910,7 @@ mod tests {
 
         let mut phone = ServerPairingSession::new(
             started.session_id,
+            *started.pairing_psk,
             Ed25519KeyPair::from_signing_key_bytes(&PHONE_SEED).unwrap(),
             "pixel",
         )
@@ -2112,6 +2113,7 @@ mod tests {
         .unwrap();
         let session_id = started.session_id;
         let qr_pk = started.client_x25519_public_key;
+        let pairing_psk = *started.pairing_psk;
 
         let phone_identity = Ed25519KeyPair::from_signing_key_bytes(&PHONE_SEED).unwrap();
         let phone_key = phone_identity.verifying_key_bytes();
@@ -2128,7 +2130,8 @@ mod tests {
         let phone_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let daemon = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
 
-        let mut phone = ServerPairingSession::new(session_id, phone_identity, "pixel").unwrap();
+        let mut phone =
+            ServerPairingSession::new(session_id, pairing_psk, phone_identity, "pixel").unwrap();
         let init = phone.create_init().unwrap();
         send_frame(
             &phone_socket,
@@ -2508,6 +2511,7 @@ mod tests {
     ) -> PairingInit {
         let mut phone = ServerPairingSession::new(
             session_id,
+            [0x55u8; 32],
             Ed25519KeyPair::from_signing_key_bytes(&PHONE_SEED).unwrap(),
             "pixel",
         )
@@ -3014,6 +3018,7 @@ mod tests {
         .unwrap();
         let mut phone = ServerPairingSession::new(
             started.session_id,
+            *started.pairing_psk,
             Ed25519KeyPair::from_signing_key_bytes(&PHONE_SEED).unwrap(),
             "",
         )
@@ -3088,6 +3093,7 @@ mod tests {
         .unwrap();
         let mut phone = ServerPairingSession::new(
             started.session_id,
+            *started.pairing_psk,
             Ed25519KeyPair::from_signing_key_bytes(&PHONE_SEED).unwrap(),
             name,
         )

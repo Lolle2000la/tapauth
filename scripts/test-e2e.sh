@@ -1631,7 +1631,7 @@ fi
 #
 # `start-pairing` prints the QR on a single `URL=` line, in the v2 form
 #
-#   tapauth://pair?v=2&sid=<32 hex>&pk=<64 hex>[&p=<udp port>][&ip4=…][&ip6=…]
+#   tapauth://pair?v=2&sid=<32 hex>&pk=<64 hex>&k=<64 hex>[&p=<udp port>][&ip4=…][&ip6=…]
 #
 # so every field has to be read as a query parameter. Splitting that line on `=`
 # (`cut -d'=' -f2`, what this phase used to do) truncates it at the first `=`
@@ -1698,16 +1698,16 @@ pair_url_del() {
 # require_pair_url_v2 <url> <label> [require_udp_endpoint]
 #
 # Fails loudly (exit 1) unless the QR is a usable v2 pairing URL: `v=2`, a
-# 32-hex `sid`, a 64-hex non-zero `pk`. With `require_udp_endpoint=1` the QR must
-# also carry a UDP endpoint (`p` and `ip4`), which is what makes a run a *UDP*
-# pairing rather than a BLE one. Always echoes the reconstructed keys, so the
-# log shows exactly which URL the phone was given.
+# 32-hex `sid`, a 64-hex non-zero `pk`, and a 64-hex non-zero `k`. With
+# `require_udp_endpoint=1` the QR must also carry a UDP endpoint (`p` and `ip4`),
+# which is what makes a run a *UDP* pairing rather than a BLE one.
 require_pair_url_v2() {
     local url=$1 label=$2 require_udp=${3:-0}
-    local v sid pk p ip4 ip6 err=""
+    local v sid pk k p ip4 ip6 err=""
     v=$(pair_url_param "$url" v)
     sid=$(pair_url_param "$url" sid)
     pk=$(pair_url_param "$url" pk)
+    k=$(pair_url_param "$url" k)
     p=$(pair_url_param "$url" p)
     ip4=$(pair_url_param "$url" ip4)
     ip6=$(pair_url_param "$url" ip6)
@@ -1719,6 +1719,10 @@ require_pair_url_v2() {
         err="pk='$pk' is the all-zero key"
     elif ! printf '%s' "$pk" | grep -Eq '^[0-9a-fA-F]{64}$'; then
         err="pk='$pk' (expected 64 hex characters)"
+    elif printf '%s' "$k" | grep -Eq '^0+$'; then
+        err="k is the all-zero key"
+    elif ! printf '%s' "$k" | grep -Eq '^[0-9a-fA-F]{64}$'; then
+        err="k (expected 64 hex characters)"
     elif [ "$require_udp" = "1" ] && [ -z "$p" ]; then
         err="p is empty (the QR carries no ephemeral UDP pairing port)"
     elif [ "$require_udp" = "1" ] && [ -z "$ip4" ]; then
@@ -1726,17 +1730,17 @@ require_pair_url_v2() {
     fi
     if [ -n "$err" ]; then
         echo "❌ ERROR (${label}): not a usable v2 pairing URL: $err"
-        echo "   QR keys: v='$v' sid='$sid' pk='$pk' p='$p' ip4='$ip4' ip6='$ip6'"
+        echo "   QR keys: v='$v' sid='$sid' pk='$pk' k=<redacted> p='$p' ip4='$ip4' ip6='$ip6'"
         exit 1
     fi
-    echo "✅ ${label}: v2 QR keys v='$v' sid='$sid' pk='$pk' p='$p' ip4='$ip4' ip6='$ip6'"
+    echo "✅ ${label}: v2 QR keys v='$v' sid='$sid' pk='$pk' k=<redacted> p='$p' ip4='$ip4' ip6='$ip6'"
 }
 
 # pair_url_for_emulator <url>: rewrite the QR's `ip4` to 10.0.2.2, the QEMU SLIRP
 # alias for the host, because the QR's LAN address is not routable from inside
 # the guest. This does not weaken the handshake: the endpoints are NOT part of
-# the pairing transcript, and the identity pin (`pk`) travels in the same URL and
-# is still verified by the phone. `p`/`sid`/`pk`/`ip6` are left untouched, and a
+# the pairing transcript, and the identity pin (`pk`) and optical PSK (`k`)
+# travel in the same URL. `p`/`sid`/`pk`/`k`/`ip6` are left untouched, and a
 # BLE-only QR (no `ip4`) is returned unchanged instead of gaining a bogus one.
 pair_url_for_emulator() {
     local url=$1
