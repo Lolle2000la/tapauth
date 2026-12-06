@@ -5,8 +5,8 @@ use super::transcript::{
 use super::*;
 use crate::crypto::{
     compute_pairing_abort_tag, compute_pairing_transcript_hash, decrypt_with_key,
-    derive_pairing_keys_and_sas, encrypt_with_key, sign_ed25519, verify_ed25519, Ed25519KeyPair,
-    PairingSessionKeys, PairingTranscript, X25519KeyPair,
+    derive_pairing_keys_and_sas, encrypt_with_key, sign_ed25519, verify_ed25519, CryptoError,
+    Ed25519KeyPair, PairingSessionKeys, PairingTranscript, X25519KeyPair,
 };
 use crate::protocol::messages::{ProtocolError, PROTOCOL_VERSION_V2};
 use crate::protocol::pb::*;
@@ -46,6 +46,8 @@ pub(super) struct LiveServerPairing {
     /// Ephemeral `x_S`. Taken — and zeroized on drop — as soon as the session
     /// keys are derived, and again on [`ServerPairingSession::conclude`].
     x25519_keypair: Option<X25519KeyPair>,
+    /// Optical 256-bit QR PSK, taken when session keys are derived.
+    pairing_psk: Option<Zeroizing<[u8; 32]>>,
     server_identity: Ed25519KeyPair,
     server_device_name: String,
     /// Exactly what `PairingInit` advertised; their **wire ids** enter `H`, so they
@@ -119,17 +121,22 @@ impl ServerPairingSession {
         self.live.as_mut().ok_or(ProtocolError::SessionConcluded)
     }
 
-    /// Create the phone's half of a pairing, from the scanned QR `sid`.
+    /// Create the phone's half of a pairing, from the scanned QR `sid` and `k`.
     ///
     /// `server_identity` is the phone's long-term `Ed_S`.
     pub fn new(
         session_id: [u8; PAIRING_SESSION_ID_LEN],
+        pairing_psk: [u8; 32],
         server_identity: Ed25519KeyPair,
         server_device_name: &str,
     ) -> Result<Self, ProtocolError> {
+        if bool::from(pairing_psk.ct_eq(&[0u8; 32])) {
+            return Err(ProtocolError::Crypto(CryptoError::InvalidKeyLength));
+        }
         Ok(Self::build(
             session_id,
             X25519KeyPair::generate()?,
+            Zeroizing::new(pairing_psk),
             server_identity,
             server_device_name,
         ))
@@ -143,6 +150,7 @@ impl ServerPairingSession {
     fn build(
         session_id: [u8; PAIRING_SESSION_ID_LEN],
         x25519_keypair: X25519KeyPair,
+        pairing_psk: Zeroizing<[u8; 32]>,
         server_identity: Ed25519KeyPair,
         server_device_name: &str,
     ) -> Self {
@@ -153,6 +161,7 @@ impl ServerPairingSession {
             live: Some(LiveServerPairing {
                 server_x25519_public_key,
                 x25519_keypair: Some(x25519_keypair),
+                pairing_psk: Some(pairing_psk),
                 server_identity,
                 server_device_name: truncate_utf8(
                     server_device_name,
@@ -329,11 +338,16 @@ impl ServerPairingSession {
                     .ok_or(ProtocolError::MissingField("x25519_keypair"))?
                     .diffie_hellman(&client_x25519_public_key)?,
             );
-            let keys = derive_pairing_keys_and_sas(&shared_secret, &transcript_hash)?;
+            let pairing_psk = live
+                .pairing_psk
+                .as_ref()
+                .ok_or(ProtocolError::MissingField("pairing_psk"))?;
+            let keys = derive_pairing_keys_and_sas(&shared_secret, pairing_psk, &transcript_hash)?;
             drop(shared_secret);
-            // `x_S` has served its only purpose: take it so it is zeroized and the
-            // session cannot derive a second set of keys from it.
+            // `x_S` and `pairing_psk` have served their only purpose: take both so
+            // they are zeroized and the session cannot derive a second set of keys.
             live.x25519_keypair = None;
+            live.pairing_psk = None;
 
             live.transcript_hash = Some(transcript_hash);
             live.keys = Some(keys);
@@ -392,12 +406,14 @@ impl ServerPairingSession {
     pub(super) fn build_with_material(
         session_id: [u8; PAIRING_SESSION_ID_LEN],
         x25519_keypair: X25519KeyPair,
+        pairing_psk: [u8; 32],
         server_identity: Ed25519KeyPair,
         server_device_name: &str,
     ) -> Self {
         Self::build(
             session_id,
             x25519_keypair,
+            Zeroizing::new(pairing_psk),
             server_identity,
             server_device_name,
         )

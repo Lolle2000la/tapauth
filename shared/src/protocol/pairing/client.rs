@@ -60,6 +60,8 @@ pub(super) struct LiveClientPairing {
     /// keys are derived, and again on [`ClientPairingState::conclude`], so the
     /// secret cannot be reused by a later operation.
     x25519_keypair: Option<X25519KeyPair>,
+    /// One-time optical 256-bit QR PSK, taken when session keys are derived.
+    pairing_psk: Option<Zeroizing<[u8; 32]>>,
     client_identity: Ed25519KeyPair,
     client_device_name: String,
     /// Encoding of the first accepted `PairingInit`, for idempotent retries.
@@ -110,10 +112,19 @@ impl ClientPairingState {
         let mut session_id = [0u8; PAIRING_SESSION_ID_LEN];
         getrandom::fill(&mut session_id)
             .map_err(|_| ProtocolError::Crypto(CryptoError::RandomGenerationFailed))?;
+        let mut pairing_psk = Zeroizing::new([0u8; 32]);
+        loop {
+            getrandom::fill(&mut *pairing_psk)
+                .map_err(|_| ProtocolError::Crypto(CryptoError::RandomGenerationFailed))?;
+            if pairing_psk.iter().any(|b| *b != 0) {
+                break;
+            }
+        }
         let x25519_keypair = X25519KeyPair::generate()?;
         Ok(Self::build(
             session_id,
             x25519_keypair,
+            pairing_psk,
             client_identity,
             client_device_name,
             endpoint,
@@ -129,6 +140,7 @@ impl ClientPairingState {
     fn build(
         session_id: [u8; PAIRING_SESSION_ID_LEN],
         x25519_keypair: X25519KeyPair,
+        pairing_psk: Zeroizing<[u8; 32]>,
         client_identity: Ed25519KeyPair,
         client_device_name: &str,
         endpoint: PairingEndpoint,
@@ -137,11 +149,11 @@ impl ClientPairingState {
         let client_x25519_public_key = x25519_keypair.public_key_bytes();
         let client_ed25519_public_key = client_identity.verifying_key_bytes();
         let pairing_adv_id = derive_ble_pairing_adv_id(&session_id, &client_x25519_public_key);
-        // The QR carries the key as hex; the byte-taking form is infallible because
-        // `hex::encode` of a 32-byte key is always the 64 hex characters `pk` requires.
+        // The QR carries the key and optical PSK as hex.
         let qr_url = generate_pairing_url_v2_for_key(
             &session_id,
             &client_x25519_public_key,
+            &pairing_psk,
             endpoint.udp_port,
             endpoint.ipv4,
             endpoint.ipv6,
@@ -155,6 +167,7 @@ impl ClientPairingState {
             negotiated: None,
             live: Some(LiveClientPairing {
                 x25519_keypair: Some(x25519_keypair),
+                pairing_psk: Some(pairing_psk.clone()),
                 client_identity,
                 client_device_name: truncate_utf8(
                     client_device_name,
@@ -170,6 +183,7 @@ impl ClientPairingState {
         let started = StartedPairing {
             session_id,
             client_x25519_public_key,
+            pairing_psk,
             pairing_adv_id,
             qr_url,
         };
@@ -272,7 +286,11 @@ impl ClientPairingState {
                 .ok_or(ProtocolError::MissingField("x25519_keypair"))?
                 .diffie_hellman(&server_x25519_public_key)?,
         );
-        let keys = derive_pairing_keys_and_sas(&shared_secret, &transcript_hash)?;
+        let pairing_psk = live
+            .pairing_psk
+            .as_ref()
+            .ok_or(ProtocolError::MissingField("pairing_psk"))?;
+        let keys = derive_pairing_keys_and_sas(&shared_secret, pairing_psk, &transcript_hash)?;
         drop(shared_secret);
 
         let signed = context_with_hash(PAIRING_CLIENT_SIG_CONTEXT, &transcript_hash);
@@ -295,9 +313,10 @@ impl ClientPairingState {
         live.server_ed25519_public_key = Some(server_ed25519_public_key);
         live.transcript_hash = Some(transcript_hash);
         live.keys = Some(keys);
-        // `x_C` has served its only purpose. Take it now so it is zeroized and can
-        // never be reused, even by a later retry or a resurrected session.
+        // `x_C` and `pairing_psk` have served their only purpose. Take both now so
+        // they are zeroized and can never be reused.
         live.x25519_keypair = None;
+        live.pairing_psk = None;
         // Persisted metadata, not key material: it stays answerable after `conclude`.
         self.negotiated = Some(negotiated);
         self.response = Some(response);
@@ -343,6 +362,7 @@ impl ClientPairingState {
     pub(super) fn build_with_material(
         session_id: [u8; PAIRING_SESSION_ID_LEN],
         x25519_keypair: X25519KeyPair,
+        pairing_psk: [u8; 32],
         client_identity: Ed25519KeyPair,
         client_device_name: &str,
         endpoint: PairingEndpoint,
@@ -351,6 +371,7 @@ impl ClientPairingState {
         Self::build(
             session_id,
             x25519_keypair,
+            Zeroizing::new(pairing_psk),
             client_identity,
             client_device_name,
             endpoint,

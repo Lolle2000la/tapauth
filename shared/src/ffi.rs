@@ -698,22 +698,27 @@ impl PairingSession {
     /// ## Arguments
     ///
     /// * `session_id` - 16-byte `sid` from the QR code
+    /// * `pairing_psk` - 32-byte one-time optical PSK `k` from the QR code
     /// * `server_ed25519_priv_key` - 32-byte (or 64-byte keypair) private `Ed_S`
     /// * `server_device_name` - display name, truncated to 64 UTF-8 bytes
     ///
     /// ## Errors
     ///
-    /// - [`TapauthError::Argument`]: wrong session-id or key length
-    /// - [`TapauthError::Security`]: ephemeral key generation fails
+    /// - [`TapauthError::Argument`]: wrong session-id, pairing-key, or Ed25519 key length
+    /// - [`TapauthError::Security`]: all-zero `pairing_psk` or ephemeral key generation failure
     #[uniffi::constructor]
     pub fn new(
         session_id: Vec<u8>,
+        pairing_psk: Vec<u8>,
         server_ed25519_priv_key: Vec<u8>,
         server_device_name: String,
     ) -> Result<Arc<Self>, TapauthError> {
+        let pairing_psk = Zeroizing::new(pairing_psk);
         let session_id = fixed::<PAIRING_SESSION_ID_LEN>(&session_id, "sessionId")?;
+        let psk_arr = Zeroizing::new(fixed::<32>(&pairing_psk, "pairingPsk")?);
         let identity = read_ed25519_keypair(&server_ed25519_priv_key, "serverEd25519PrivKey")?;
-        let session = ServerPairingSession::new(session_id, identity, &server_device_name)?;
+        let session =
+            ServerPairingSession::new(session_id, *psk_arr, identity, &server_device_name)?;
         Ok(Arc::new(Self {
             inner: Mutex::new(session),
         }))
@@ -1971,6 +1976,7 @@ mod tests {
         let identity_public = identity.verifying_key_bytes();
         let session = PairingSession::new(
             session_id.to_vec(),
+            started.pairing_psk.to_vec(),
             identity.signing_key_bytes().to_vec(),
             "pixel".to_string(),
         )
@@ -2106,6 +2112,7 @@ mod tests {
         drop(session);
         let fresh = PairingSession::new(
             session_id.to_vec(),
+            vec![0x5Au8; 32],
             Ed25519KeyPair::generate()
                 .unwrap()
                 .signing_key_bytes()
@@ -2163,6 +2170,7 @@ mod tests {
         .unwrap();
         let session = PairingSession::new(
             started.session_id.to_vec(),
+            started.pairing_psk.to_vec(),
             Ed25519KeyPair::generate()
                 .unwrap()
                 .signing_key_bytes()
@@ -2294,6 +2302,7 @@ mod tests {
         let before = conclude_count();
         let session = PairingSession::new(
             [0x7Bu8; PAIRING_SESSION_ID_LEN].to_vec(),
+            vec![0x55u8; 32],
             Ed25519KeyPair::generate()
                 .unwrap()
                 .signing_key_bytes()
@@ -2559,6 +2568,7 @@ mod tests {
         let session_id = [0xBAu8; PAIRING_SESSION_ID_LEN];
         let session = PairingSession::new(
             session_id.to_vec(),
+            vec![0x5Au8; 32],
             Ed25519KeyPair::generate()
                 .unwrap()
                 .signing_key_bytes()
@@ -2604,6 +2614,7 @@ mod tests {
         let session_id = [0xF1u8; PAIRING_SESSION_ID_LEN];
         let session = PairingSession::new(
             session_id.to_vec(),
+            vec![0x5Au8; 32],
             Ed25519KeyPair::generate()
                 .unwrap()
                 .signing_key_bytes()
@@ -2635,12 +2646,14 @@ mod tests {
         let identity = Ed25519KeyPair::generate().unwrap();
         let first = PairingSession::new(
             session_id.to_vec(),
+            vec![0x5Au8; 32],
             identity.signing_key_bytes().to_vec(),
             "pixel".to_string(),
         )
         .unwrap();
         let second = PairingSession::new(
             session_id.to_vec(),
+            vec![0x5Au8; 32],
             identity.signing_key_bytes().to_vec(),
             "pixel".to_string(),
         )
@@ -2677,6 +2690,7 @@ mod tests {
     fn poisoned_pairing_session_lock_is_a_state_error() {
         let session = PairingSession::new(
             [0xC1u8; PAIRING_SESSION_ID_LEN].to_vec(),
+            vec![0x55u8; 32],
             Ed25519KeyPair::generate()
                 .unwrap()
                 .signing_key_bytes()
@@ -2796,6 +2810,29 @@ mod tests {
         assert!(matches!(
             extract_temporal_identifier(short.encode_to_vec()),
             Err(TapauthError::Argument { .. })
+        ));
+    }
+
+    #[test]
+    fn pairing_session_rejects_invalid_or_all_zero_pairing_psk() {
+        let sid = [0xC1u8; PAIRING_SESSION_ID_LEN].to_vec();
+        let priv_key = Ed25519KeyPair::generate()
+            .unwrap()
+            .signing_key_bytes()
+            .to_vec();
+
+        assert!(matches!(
+            PairingSession::new(
+                sid.clone(),
+                vec![0x55; 31],
+                priv_key.clone(),
+                "pixel".to_string()
+            ),
+            Err(TapauthError::Argument { .. })
+        ));
+        assert!(matches!(
+            PairingSession::new(sid, vec![0u8; 32], priv_key, "pixel".to_string()),
+            Err(TapauthError::Security { .. })
         ));
     }
 }

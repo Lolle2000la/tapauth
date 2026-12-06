@@ -74,6 +74,10 @@ fn check_parse(url: &str) {
                 key.iter().any(|byte| *byte != 0),
                 "accepted the all-zero pk from {url:?}, the phone's skip-the-QR-comparison sentinel"
             );
+            assert!(
+                info.pairing_psk.iter().any(|byte| *byte != 0),
+                "accepted the all-zero pairing_psk from {url:?}"
+            );
             assert_ne!(
                 info.port,
                 Some(0),
@@ -90,6 +94,7 @@ fn check_parse(url: &str) {
             let regenerated = generate_pairing_url_v2_for_key(
                 &session_id,
                 &key_bytes,
+                &info.pairing_psk,
                 info.port,
                 info.ipv4,
                 info.ipv6,
@@ -106,6 +111,10 @@ fn check_parse(url: &str) {
                 hex::decode(&reparsed.public_key_hex).ok(),
                 Some(key),
                 "{url:?} lost its pk through {regenerated:?}"
+            );
+            assert_eq!(
+                reparsed.pairing_psk, info.pairing_psk,
+                "{url:?} lost its k through {regenerated:?}"
             );
             assert_eq!(
                 reparsed.port, info.port,
@@ -156,7 +165,12 @@ fn check_generated(data: &[u8]) {
         _ => None,
     };
 
-    let url = generate_pairing_url_v2_for_key(&session_id, &key, port, ipv4, ipv6);
+    let mut psk = take::<32>(data, 74);
+    if psk.iter().all(|byte| *byte == 0) {
+        psk[0] = 1;
+    }
+
+    let url = generate_pairing_url_v2_for_key(&session_id, &key, &psk, port, ipv4, ipv6);
     assert!(
         url.len() <= MAX_PAIRING_URL_LEN,
         "the generator wrote a {} byte URL, above the {MAX_PAIRING_URL_LEN} byte cap: {url:?}",
@@ -174,6 +188,7 @@ fn check_generated(data: &[u8]) {
         Some(key.to_vec()),
         "{url:?} lost its pk"
     );
+    assert_eq!(*parsed.pairing_psk, psk, "{url:?} lost its k");
     assert_eq!(
         parsed.port,
         port.filter(|port| *port != 0),
