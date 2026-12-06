@@ -76,7 +76,7 @@ sequenceDiagram
 
 When the user triggers pairing (`StartPairing` IPC):
 
-1. The Client generates a cryptographically random 16-byte `session_id` (`sid`) and an ephemeral X25519 keypair $(x_C, X_C)$. (The Client's long-term `CSK` is generated upon first completion if none exists yet.)
+1. The Client generates a cryptographically random 16-byte `session_id` (`sid`), a random non-zero 32-byte one-time optical pairing PSK (`k`, $\text{PSK}_{\text{QR}}$), and an ephemeral X25519 keypair $(x_C, X_C)$. (The Client's long-term `CSK` is generated upon first completion if none exists yet.)
 2. **UDP Listener** (if `enable_network` is true):
    * The daemon binds an ephemeral dual-stack UDP socket (`[::]:0`, `IPV6_V6ONLY = false`, without `SO_REUSEPORT`) and opens a UDP firewall rule via `FirewallGuard::new(port, Protocol::Udp)`.
    * Using an ephemeral pairing socket prevents datagram contention with `daemon.udp_socket` (`udp_port`) if an authentication attempt runs concurrently, and keeps the pairing socket isolated.
@@ -89,18 +89,19 @@ When the user triggers pairing (`StartPairing` IPC):
    * The daemon keeps the **same static 4-characteristic GATT service** registered (with `PAIRING_CHAR_UUID`), avoiding Android `BD_ADDR` GATT handle cache staleness immediately after pairing.
 4. **QR Code URL**:
    ```text
-   tapauth://pair?v=2&sid=<32 hex>&pk=<64 hex>[&p=<udp_port>][&ip4=<ipv4>][&ip6=<ipv6>]
+   tapauth://pair?v=2&sid=<32 hex>&pk=<64 hex>&k=<64 hex>[&p=<udp_port>][&ip4=<ipv4>][&ip6=<ipv6>]
    ```
    * `v=2`: Protocol v2 pairing version; every other version is refused.
    * `sid`: 16-byte random session identifier, written as exactly 32 hex characters.
-   * `pk`: Client's 32-byte ephemeral X25519 public key $X_C$, written as exactly 64 hex characters and never the all-zero key (the Server reads an all-zero `pk` as its "skip the QR comparison" sentinel, so an honest Client never emits one).
+   * `pk`: Client's 32-byte ephemeral X25519 public key $X_C$, written as exactly 64 hex characters and never the all-zero key.
+   * `k`: One-time 32-byte optical pre-shared key ($\text{PSK}_{\text{QR}}$), written as exactly 64 hex characters and never all-zero. Carried strictly out-of-band in the QR code (never transmitted over UDP/BLE or included in `pairing_adv_id`), providing post-quantum HNDL confidentiality for the handshake and provisioned `CSK`.
    * `p`, `ip4`, `ip6`: **optional** — the ephemeral UDP pairing port and the Client's IPv4/IPv6 addresses, present only when a UDP pairing socket exists; a BLE-only session omits all three and the Server must proceed without them when BLE is available. A present `p` is ASCII digits in `1..=65535` (`0` is not an endpoint).
-   * The whole URL is capped at 512 bytes (`MAX_PAIRING_URL_LEN`, `shared/src/models.rs`), every query key may appear at most once, and values are percent-encoded by the generator and percent-decoded by the parser under mirrored rules — `generate_pairing_url_v2` and `PairingInfo::parse` in `shared/src/models.rs`, with `PairingUrl.parse` in Kotlin and `shared/testdata/pairing_url_vectors.json` pinning the two together.
+   * The whole URL (at most 262 bytes with all components present, encoding to QR Version 12-M) is capped at 512 bytes (`MAX_PAIRING_URL_LEN`, `shared/src/models.rs`), every query key may appear at most once, and values are percent-encoded by the generator and percent-decoded by the parser under mirrored rules — `generate_pairing_url_v2` and `PairingInfo::parse` in `shared/src/models.rs`, with `PairingUrl.parse` in Kotlin and `shared/testdata/pairing_url_vectors.json` pinning the two together.
 
 ### Step 2: Server Initiates Unified UDP + BLE Transport Race (`PairingInit`)
 
 Upon scanning the QR code, the Server (Android):
-1. Parses `v`, `sid`, `pk` ($X_C$), and optional `p` / `ip4` / `ip6`.
+1. Parses `v`, `sid`, `pk` ($X_C$), `k` ($\text{PSK}_{\text{QR}}$), and optional `p` / `ip4` / `ip6`.
 2. Generates its own ephemeral X25519 keypair $(x_S, X_S)$.
 3. Constructs a single `PairingPacket { version: 2, session_id, msg: PairingInit(...) }` containing:
    * `server_x25519_public_key` ($X_S$)
@@ -127,7 +128,8 @@ The abort of a refusal decided at that point is **sent without a MAC** (`auth_ta
 2. The Client computes the canonical **Handshake Transcript Hash** $H$ over all security-relevant parameters (`version`, `session_id`, $X_C$, $X_S$, $Ed_C$, $Ed_S$, normalized device names, the full `supported_*` lists, and the selected algorithms — see [`cryptography-specification.md`](cryptography-specification.md)).
 3. The Client signs `"tapauth-pair-client-sig-v2" || H` using its static Ed25519 private key ($Ed_{C,\text{priv}}$) to prove possession of $Ed_C$ and bind it to the transcript.
 4. The Client computes $Z = \text{X25519}(x_C, X_S)$ (aborting on all-zero low-order output) and derives:
-   $$\text{PRK} = \text{HKDF-Extract}_{\text{SHA256}}(\text{salt} = H,\; \text{IKM} = Z)$$
+   $$\text{stage1} = \text{HKDF-Extract}_{\text{SHA256}}(\text{salt} = \text{PSK}_{\text{QR}},\; \text{IKM} = Z)$$
+   $$\text{PRK} = \text{HKDF-Extract}_{\text{SHA256}}(\text{salt} = \text{stage1},\; \text{IKM} = H)$$
    * $K_{\text{c2s}} = \text{HKDF-Expand}(\text{PRK},\; \texttt{"tapauth-pair-v2-c2s"},\; 32)$
    * $K_{\text{s2c}} = \text{HKDF-Expand}(\text{PRK},\; \texttt{"tapauth-pair-v2-s2c"},\; 32)$
    * $\text{SAS\_bytes} = \text{HKDF-Expand}(\text{PRK},\; \texttt{"tapauth-pair-v2-sas"},\; 8)$
@@ -145,7 +147,7 @@ Before displaying the SAS to the user, the Server **must**:
 
 A failing check does **not** produce a `PairingAbort`. The Server logs the rejection (`PairingResponse rejected: …`) and **silently drops the packet**, then keeps listening for an acceptable `PairingResponse` on either transport until its own response deadline expires (`server-android/app/src/main/java/dev/rourunisen/tapauth/network/PairingSession.kt:72-74`, `:473-500`, `:503-530`; the Rust entry point returns `ProtocolError::ChallengeMismatch` / `ProtocolError::UnsupportedAlgorithm` / `ProtocolError::InvalidMessageFormat` — the last one for a `client_device_name` over 64 UTF-8 bytes, which is refused rather than truncated — for the caller to swallow). This is deliberate: the pairing UDP port and the BLE characteristic are reachable by anyone on the link, so one spoofed packet must not be able to abort a pairing that is in progress. Only an *authenticated* `PairingAbort` (MAC'd under $K_{\text{dir}}$, see below) or the deadline ends the session early, and the Server's own abort reasons are limited to `USER_REJECTED_SAS` and `SESSION_EXPIRED` (`PairingSession.kt:177-181`). `KEY_MISMATCH` and `PROTOCOL_ERROR` therefore remain declared in [`proto/auth_protocol.proto`](../../../proto/auth_protocol.proto) but are never emitted for an unverifiable response — neither side learns why the packet was ignored.
 
-Because **both** $K_{\text{c2s}}/K_{\text{s2c}}$ and $\text{SAS}$ are derived from $\text{HKDF-Extract}(\text{salt}=H, \text{ikm}=Z)$, tampering with **any** field — $X_C, X_S, Ed_C, Ed_S$, device names, or negotiated algorithms — produces a completely different $H$ and causes an overwhelming SAS mismatch (1 in $10^6$).
+Because **both** $K_{\text{c2s}}/K_{\text{s2c}}$ and $\text{SAS}$ are derived from the two-stage $\text{HKDF-Extract}$ over $\text{PSK}_{\text{QR}}$, $Z$, and $H$, tampering with **any** field — $X_C, X_S, Ed_C, Ed_S$, device names, or negotiated algorithms — or scanning a mismatched $\text{PSK}_{\text{QR}}$ produces a completely different $\text{PRK}$ and causes an overwhelming SAS mismatch (1 in $10^6$) plus AEAD decryption failure.
 
 **The user MUST visually confirm that the SAS displayed on both screens is identical before confirming.**
 * If the user cancels/rejects on either screen, that side sends an authenticated `PairingAbort(USER_REJECTED_SAS)` (`auth_tag = HMAC-SHA256(K_dir, "tapauth-pair-v2-abort" || H || be32(reason))`), via `CancelPairing` IPC from the GUI on Linux or directly from the Phone.
