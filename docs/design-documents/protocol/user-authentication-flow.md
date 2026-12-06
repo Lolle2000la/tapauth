@@ -11,10 +11,10 @@ In v2, if the verified request carries optional signed contextual fields (`pam_s
 ```mermaid
 flowchart TD
     A[Server receives, decrypts & verifies AuthenticationRequest] --> B{User approves biometric prompt?}
-    B -- Yes --> C[Sign AuthenticationGrant (challenge) -> Send & retransmit 500ms]
-    B -- No, Explicit Deny --> D[Sign AuthenticationDenial (challenge) -> Send & retransmit 500ms]
+    B -- Yes --> C["Sign AuthenticationGrant (challenge) -> Send & retransmit 500ms"]
+    B -- No, Explicit Deny --> D["Sign AuthenticationDenial (challenge) -> Send & retransmit 500ms"]
     B -- Dismiss / Timeout --> E[End silently on timeout]
-    C --> F[Wait for verified GrantConfirmation (UDP Unicast / BLE Notify)]
+    C --> F["Wait for verified GrantConfirmation (UDP Unicast / BLE Notify)"]
 ```
 
 A user who explicitly declines is reported to the Client via `AuthenticationDenial` (bound to `challenge` and retransmitted every 500ms until confirmed by `GrantConfirmation`), which surfaces as an explicit denial on PAM (`PAM_PERM_DENIED` on GUI/PAM hosts). Timeouts end silently without sending a denial.

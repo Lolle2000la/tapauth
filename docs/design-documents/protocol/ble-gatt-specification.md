@@ -23,8 +23,7 @@ The 10-byte `ServiceData[SERVICE_UUID]` value distinguishes the mode without rev
    * **Value**: First **10 bytes** of `MAC(hash_alg, CSK, u64_be(window))`, where `window = floor(unix_time / 60)` — the same identifier as [`authentication-flow.md`](authentication-flow.md) §2.1, truncated to the first **10 bytes** for the advertisement. `MAC` is HMAC-SHA256, the `HashAlgorithm::SHA256` of the negotiated id — the only hash v2 implements, and the `hash_alg` tag stays in place so a future value reuses this derivation unchanged.
    * Matched by paired Servers' background scanner against their cached `(current_window, previous_window)` 10-byte temporal ID table.
 2. **Pairing Discovery**:
-   * **Value**:
-     $$\text{pairing\_adv\_id} = \text{SHA-256}(\texttt{"tapauth-ble-pair-v2"} \parallel \text{session\_id} \parallel X_C)[0..10]$$
+   * **Value**: $`\text{pairing\_adv\_id} = \text{SHA-256}(\texttt{"tapauth-ble-pair-v2"} \parallel \text{session\_id} \parallel X_C)[0..10]`$
    * Advertised only while a QR-initiated pairing session is open.
    * Only the Server that just scanned the QR code knows `(sid, pk)` and configures an exact 10-byte hardware `ScanFilter` (`mask = 0xFF * 10`). Other phones see an unrecognized 10-byte value and ignore it completely (zero unsolicited pairing spam).
 
