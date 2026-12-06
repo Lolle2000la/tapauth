@@ -5,16 +5,15 @@ import android.content.Context
 import android.content.Intent
 import android.os.SystemClock
 import android.util.Log
-import android.view.View
-import android.widget.RemoteViews
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.lifecycleScope
+import dev.rourunisen.tapauth.R
 import dev.rourunisen.tapauth.TapAuthApplication
 import dev.rourunisen.tapauth.data.AuthContextDisplay
+import dev.rourunisen.tapauth.data.AuthPromptStrings
 import dev.rourunisen.tapauth.data.AuthRequest
-import dev.rourunisen.tapauth.data.ContextSanitizer
 import dev.rourunisen.tapauth.data.KeypairRepository
 import dev.rourunisen.tapauth.data.TransportType
 import java.util.UUID
@@ -310,58 +309,23 @@ class AuthRequestManager private constructor() {
                     PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
                 )
 
-            // §3.3: the primary header stays `username@hostname`; the secondary line below it is
-            // the re-sanitized caller context, capped at two lines with an end ellipsis.
-            val secondaryLine = AuthContextDisplay.contextLine(authRequest)
-            // The identity strings are peer-chosen (`client_hostname` comes from the provision
-            // payload), so the header is sanitized too rather than rendered verbatim.
-            val displayUsername =
-                ContextSanitizer.sanitize(username, AuthContextDisplay.IDENTITY_MAX_BYTES)
-            val displayHostname =
-                ContextSanitizer.sanitize(hostname, AuthContextDisplay.IDENTITY_MAX_BYTES)
-            val displayDeviceName =
-                ContextSanitizer.sanitize(deviceName, AuthContextDisplay.IDENTITY_MAX_BYTES)
-            val contentViews =
-                RemoteViews(
-                        context.packageName,
-                        dev.rourunisen.tapauth.R.layout.notification_auth_request,
-                    )
-                    .apply {
-                        val titleId = dev.rourunisen.tapauth.R.id.notification_title
-                        val contextId = dev.rourunisen.tapauth.R.id.notification_context
-                        setTextViewText(titleId, "$displayUsername@$displayHostname")
-                        if (secondaryLine.isEmpty()) {
-                            setViewVisibility(contextId, View.GONE)
-                        } else {
-                            setTextViewText(contextId, secondaryLine)
-                            setViewVisibility(contextId, View.VISIBLE)
-                        }
-                        // A custom content view does not inherit `setContentIntent`; wire the tap
-                        // target explicitly so tapping the body still opens the prompt.
-                        setOnClickPendingIntent(
-                            dev.rourunisen.tapauth.R.id.notification_root,
-                            pendingIntent,
-                        )
-                    }
+            val prompt = AuthContextDisplay.format(authRequest, AuthPromptStrings.from(context))
 
             val notificationBuilder =
                 NotificationCompat.Builder(context, TapAuthApplication.AUTH_CHANNEL_ID)
-                    .setSmallIcon(dev.rourunisen.tapauth.R.drawable.ic_launcher_foreground)
-                    .setContentTitle("Authentication request")
-                    .setContentText("$displayDeviceName: $displayUsername@$displayHostname")
-                    .setCustomContentView(contentViews)
-                    // Clone so the collapsed and expanded views are distinct instances; both are
-                    // this same two-row layout, so the summary never loses the context line.
-                    .setCustomBigContentView(contentViews.clone())
+                    .setSmallIcon(R.drawable.ic_launcher_foreground)
+                    .setContentTitle(prompt.identity)
+                    .setContentText(prompt.notificationSummary)
+                    .setStyle(NotificationCompat.BigTextStyle().bigText(prompt.expandedBody))
                     .setContentIntent(pendingIntent)
                     .addAction(
-                        dev.rourunisen.tapauth.R.drawable.ic_launcher_foreground,
-                        "Approve",
+                        R.drawable.ic_launcher_foreground,
+                        context.getString(R.string.auth_action_approve),
                         approvePending,
                     )
                     .addAction(
-                        dev.rourunisen.tapauth.R.drawable.ic_launcher_foreground,
-                        "Deny",
+                        R.drawable.ic_launcher_foreground,
+                        context.getString(R.string.auth_action_deny),
                         denyPending,
                     )
                     .setOngoing(true)

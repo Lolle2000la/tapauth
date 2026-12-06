@@ -114,4 +114,15 @@
     <string name="settings_app_version">App Version</string>
     <string name="settings_key_exchange">Key Exchange</string>
     <string name="settings_never">never</string>
+
+    <!-- Authentication Notification & Prompt -->
+    <string name="auth_prompt_title">Approve authentication</string>
+    <string name="auth_action_approve">Approve</string>
+    <string name="auth_action_deny">Deny</string>
+    <string name="auth_context_polkit">System administration (polkit-1)</string>
+    <string name="auth_context_service">Service: %1$s</string>
+    <string name="auth_context_terminal">Terminal</string>
+    <string name="auth_transport_local_network">Local Network</string>
+    <string name="auth_transport_bluetooth">Bluetooth</string>
+    <string name="auth_from_device_via">From %1$s via %2$s</string>
 </resources>

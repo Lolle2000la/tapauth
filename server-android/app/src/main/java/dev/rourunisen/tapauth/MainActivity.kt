@@ -48,8 +48,8 @@ import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.ViewModelProvider
 import dev.rourunisen.tapauth.data.AuthContextDisplay
+import dev.rourunisen.tapauth.data.AuthPromptStrings
 import dev.rourunisen.tapauth.data.AuthRequest
-import dev.rourunisen.tapauth.data.ContextSanitizer
 import dev.rourunisen.tapauth.data.PairingUrl
 import dev.rourunisen.tapauth.service.AuthRequestManager
 import dev.rourunisen.tapauth.service.scrubLogValue
@@ -287,19 +287,13 @@ class MainActivity : FragmentActivity() {
     }
 
     private fun showBiometricPrompt(authRequest: AuthRequest) {
+        val prompt = AuthContextDisplay.format(authRequest, AuthPromptStrings.from(this))
         val promptInfo =
             BiometricPrompt.PromptInfo.Builder()
-                .setTitle("Authentication Request")
-                .setSubtitle(
-                    "Approve login for " +
-                        "${ContextSanitizer.sanitize(authRequest.username, AuthContextDisplay.IDENTITY_MAX_BYTES)}" +
-                        "@" +
-                        "${ContextSanitizer.sanitize(authRequest.hostname, AuthContextDisplay.IDENTITY_MAX_BYTES)}",
-                )
-                // Same sanitized context paragraph + device/transport line as the
-                // notification-launched prompt (AuthContextDisplay.promptDescription).
-                .setDescription(AuthContextDisplay.promptDescription(authRequest))
-                .setNegativeButtonText("Deny")
+                .setTitle(prompt.promptTitle)
+                .setSubtitle(prompt.identity)
+                .setDescription(prompt.expandedBody)
+                .setNegativeButtonText(getString(R.string.auth_action_deny))
                 .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
                 .build()
 

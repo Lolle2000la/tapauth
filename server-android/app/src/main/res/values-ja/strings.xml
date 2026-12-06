@@ -111,4 +111,15 @@
     <string name="settings_app_version">アプリバージョン</string>
     <string name="settings_key_exchange">鍵交換</string>
     <string name="settings_never">なし</string>
+
+    <!-- 認証通知と生体認証プロンプト -->
+    <string name="auth_prompt_title">認証を承認</string>
+    <string name="auth_action_approve">承認</string>
+    <string name="auth_action_deny">拒否</string>
+    <string name="auth_context_polkit">システム管理 (polkit-1)</string>
+    <string name="auth_context_service">サービス：%1$s</string>
+    <string name="auth_context_terminal">ターミナル</string>
+    <string name="auth_transport_local_network">ローカルネットワーク</string>
+    <string name="auth_transport_bluetooth">Bluetooth</string>
+    <string name="auth_from_device_via">%1$s から %2$s 経由</string>
 </resources>

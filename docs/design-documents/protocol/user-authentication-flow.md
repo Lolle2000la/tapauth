@@ -4,9 +4,9 @@
 
 When the Server receives an `AuthenticationRequest`, verifies its AEAD tag, Client Ed25519 signature, replay nonce, and timestamp window, and confirms the target `username` is in the paired Client's `allowedUsers`, it prompts the user via notification / `BiometricPromptActivity`.
 
-In v2, if the verified request carries optional signed contextual fields (`pam_service`, `process_name`, `command_preview`, `tty_present`), the prompt renders:
-* **Primary identity**: Target `username` @ `hostname` (prominent header).
-* **Secondary context** (sanitized, truncated preview): e.g., `sudo • sudo apt full-upgrade` or `polkit-1 • pkexec`, helping the user distinguish routine commands from unexpected privilege escalations before approving.
+In v2, if the verified request carries optional signed contextual fields (`pam_service`, `process_name`, `command_preview`, `tty_present`), both the expanded notification and biometric prompt render:
+* **Primary identity**: Target `username` @ `hostname`.
+* **Action & deduplicated metadata**: The sanitized `command_preview` (or a localized `polkit-1` administration label / `pam_service` / `process_name` when no command line is present), followed by any non-redundant `pam_service`, `process_name`, `Terminal` indicator, and the paired device/transport origin — helping the user distinguish routine commands from unexpected privilege escalations before approving.
 
 ```mermaid
 flowchart TD
