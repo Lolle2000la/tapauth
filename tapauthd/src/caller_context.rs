@@ -172,7 +172,7 @@ impl KernelIdentity {
             Ok(bytes) => {
                 let args = split_cmdline(&bytes);
                 identity.argv0 = args.first().and_then(|arg| argv_basename(arg));
-                identity.command_preview = args.join(" ");
+                identity.command_preview = format_command_preview(&args);
             }
             Err(e) => identity.unexpected.push(("cmdline", e)),
         }
@@ -307,6 +307,23 @@ fn split_cmdline(bytes: &[u8]) -> Vec<String> {
         .filter(|arg| !arg.is_empty())
         .map(|arg| String::from_utf8_lossy(arg).into_owned())
         .collect()
+}
+
+/// Format a kernel `cmdline` argument slice into a human-readable preview,
+/// normalizing `argv[0]` to its basename so full binary paths do not crowd
+/// out the command arguments.
+fn format_command_preview(args: &[String]) -> String {
+    let Some((first, rest)) = args.split_first() else {
+        return String::new();
+    };
+    let head = argv_basename(first).unwrap_or_else(|| first.clone());
+    if rest.is_empty() {
+        return head;
+    }
+    let mut parts = Vec::with_capacity(args.len());
+    parts.push(head);
+    parts.extend(rest.iter().cloned());
+    parts.join(" ")
 }
 
 /// Sanitized, display-only context describing the caller as the phone shows it.
@@ -1130,5 +1147,39 @@ mod tests {
             ctx.command_preview, "sudo rm -rf /srv",
             "the argv must not be dropped for a caller that is not the helper"
         );
+    }
+
+    #[test]
+    fn command_preview_normalizes_argv0_to_basename_and_keeps_arguments() {
+        let proc = TempProc::new();
+        proc.with_exe(8300, "/usr/bin/sudo");
+        proc.with_cmdline(8300, &["/usr/bin/sudo", "apt", "install", "vim"]);
+
+        let ctx = CallerContext::resolve_with_root(8300, &request("sudo", "sudo"), proc.path());
+        assert_eq!(ctx.command_preview, "sudo apt install vim");
+    }
+
+    #[test]
+    fn command_preview_normalizes_single_arg_daemon_path() {
+        let proc = TempProc::new();
+        proc.with_exe(8400, "/usr/libexec/gdm-session-worker");
+        proc.with_cmdline(8400, &["/usr/libexec/gdm-session-worker"]);
+
+        let ctx = CallerContext::resolve_with_root(
+            8400,
+            &request("gdm-password", "gdm-session-worker"),
+            proc.path(),
+        );
+        assert_eq!(ctx.command_preview, "gdm-session-worker");
+    }
+
+    #[test]
+    fn format_command_preview_handles_empty_and_unusual_argv0() {
+        assert_eq!(format_command_preview(&[]), "");
+        assert_eq!(
+            format_command_preview(&["sudo".to_string(), "-i".to_string()]),
+            "sudo -i"
+        );
+        assert_eq!(format_command_preview(&["/".to_string()]), "/");
     }
 }

@@ -108,7 +108,7 @@ To achieve true wire evolvability, `WrapperMessage` **never** re-encodes a decod
 To give users clear context on their phone (e.g., distinguishing `sudo` from lockscreen unlock or seeing the requested command), `AuthenticationRequest` includes optional signed fields:
 * `string pam_service = 5` (max **32 UTF-8 bytes**, e.g., `"sudo"`, `"polkit-1"`, `"su"`)
 * `string process_name = 6` (max **32 UTF-8 bytes**, e.g., `"sudo"`, `"pkexec"`, resolved from the `SO_PEERCRED` PID via `/proc/<pid>/exe`, then the `cmdline` `argv[0]`, then `/proc/<pid>/comm`, and only then the caller's self-reported name — `exe` is EACCES for another UID's process without `CAP_SYS_PTRACE`)
-* `string command_preview = 7` (max **128 UTF-8 bytes**, sanitized argv preview read from `/proc/<pid>/cmdline` via kernel-verified `SO_PEERCRED` PID)
+* `string command_preview = 7` (max **128 UTF-8 bytes**, sanitized argv preview read from `/proc/<pid>/cmdline` via kernel-verified `SO_PEERCRED` PID, with `argv[0]` normalized to its basename)
 * `bool tty_present = 8`
 
 With these strict caps, worst-case `EncryptedPacket` size is **470 bytes** (strictly under the **512-byte** Bluetooth Core Spec GATT attribute maximum). See [`security-hardening.md`](security-hardening.md) for control-character and Bidi-override stripping rules.
