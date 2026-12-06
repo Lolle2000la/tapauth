@@ -3,13 +3,15 @@ package dev.rourunisen.tapauth.data
 /**
  * Represents a v2 pairing URL scanned from a QR code.
  *
- * Format: `tapauth://pair?v=2&sid={16B hex}&pk={32B X25519 hex}&p={port}&ip4={ipv4}&ip6={ipv6}`.
- * `p`, `ip4` and `ip6` are optional: a QR with no UDP endpoint describes a BLE-only pairing.
+ * Format: `tapauth://pair?v=2&sid={16B hex}&pk={32B X25519 hex}&k={32B PSK
+ * hex}&p={port}&ip4={ipv4}&ip6={ipv6}`. `p`, `ip4` and `ip6` are optional: a QR with no UDP
+ * endpoint describes a BLE-only pairing.
  */
 data class PairingUrl(
     val version: Int,
     val sessionId: String, // 32 hex chars (16 bytes) from `sid`
     val publicKey: String, // 64 hex chars (32 bytes) from `pk` = client ephemeral X25519
+    val pairingPsk: String, // 64 hex chars (32 bytes) from `k` = one-time optical pairing PSK
     val port: Int?, // from `p`; null when the QR carries no UDP endpoint
     val ipv4: String?, // from `ip4`
     val ipv6: String?, // from `ip6`
@@ -20,11 +22,19 @@ data class PairingUrl(
     /** Decode [publicKey] to the 32-byte client ephemeral X25519 public key. */
     fun publicKeyBytes(): ByteArray = hexToBytes(publicKey)
 
+    /** Decode [pairingPsk] to the 32-byte one-time optical pairing PSK. */
+    fun pairingPskBytes(): ByteArray = hexToBytes(pairingPsk)
+
+    override fun toString(): String =
+        "PairingUrl(version=$version, sessionId=$sessionId, publicKey=$publicKey, " +
+            "pairingPsk=<redacted>, port=$port, ipv4=$ipv4, ipv6=$ipv6)"
+
     companion object {
         private const val PREFIX = "tapauth://pair?"
         private const val REQUIRED_VERSION = 2
         private const val SESSION_ID_HEX_LENGTH = 32
         private const val PUBLIC_KEY_HEX_LENGTH = 64
+        private const val PAIRING_PSK_HEX_LENGTH = 64
         private const val MIN_PORT = 1
         private const val MAX_PORT = 65535
 
@@ -80,11 +90,13 @@ data class PairingUrl(
 
             val publicKey = params["pk"] ?: return null
             if (!isHex(publicKey, PUBLIC_KEY_HEX_LENGTH)) return null
-            // Rust rejects this value too (`validate_public_key` in `shared/src/models.rs`): an
-            // all-zero `pk` is the "skip the QR comparison" sentinel `pairingVerifyResponse`
-            // understands, so a scanned QR must not be able to request it, and no Client
-            // publishes a zero ephemeral key.
+            // Both parsers refuse the all-zero `pk` (pinned by `pairing_url_vectors.json`)
+            // because an honest Client always publishes a random non-zero 32-byte X25519 key.
             if (publicKey.all { it == '0' }) return null
+
+            val pairingPsk = params["k"] ?: return null
+            if (!isHex(pairingPsk, PAIRING_PSK_HEX_LENGTH)) return null
+            if (pairingPsk.all { it == '0' }) return null
 
             val port =
                 if (params.containsKey("p")) {
@@ -108,10 +120,38 @@ data class PairingUrl(
                 version = version,
                 sessionId = sessionId,
                 publicKey = publicKey,
+                pairingPsk = pairingPsk,
                 port = port,
                 ipv4 = ipv4,
                 ipv6 = ipv6,
             )
+        }
+
+        /**
+         * Redact the `k` (or percent-encoded `%6b`/`%4b`) query parameter value in a raw QR string
+         * before logging or displaying it in a diagnostic preview.
+         */
+        fun redactForLog(raw: String): String {
+            val queryStart = raw.indexOf('?')
+            if (queryStart < 0) return raw
+            val prefix = raw.substring(0, queryStart + 1)
+            val query = raw.substring(queryStart + 1)
+            val redactedQuery =
+                query.split('&').joinToString("&") { pair ->
+                    val sep = pair.indexOf('=')
+                    if (sep < 0) {
+                        pair
+                    } else {
+                        val rawKey = pair.substring(0, sep)
+                        val decodedKey = percentDecode(rawKey)
+                        if (rawKey == "k" || decodedKey == "k") {
+                            "$rawKey=<redacted>"
+                        } else {
+                            pair
+                        }
+                    }
+                }
+            return prefix + redactedQuery
         }
 
         /**

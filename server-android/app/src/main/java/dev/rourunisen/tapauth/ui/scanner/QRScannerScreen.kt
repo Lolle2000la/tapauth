@@ -196,11 +196,12 @@ private fun CameraPreview(
                                         Executors.newSingleThreadExecutor(),
                                         QRCodeAnalyzer { qrCode ->
                                             if (!hasScanned) {
+                                                val safeQrForLog = PairingUrl.redactForLog(qrCode)
                                                 Log.d(
                                                     "QRScanner",
-                                                    "QR Code detected: ${scrubLogValue(qrCode)}",
+                                                    "QR Code detected: ${scrubLogValue(safeQrForLog)}",
                                                 )
-                                                onCodeDetected(qrCode)
+                                                onCodeDetected(safeQrForLog)
                                                 onScanStatus(
                                                     context.getString(R.string.scanner_detected),
                                                 )
@@ -226,12 +227,12 @@ private fun CameraPreview(
                                                     )
                                                     Log.w(
                                                         "QRScanner",
-                                                        "Expected: tapauth://pair?v=2&sid=...&pk=..." +
+                                                        "Expected: tapauth://pair?v=2&sid=...&pk=...&k=..." +
                                                             "[&p=...&ip4=...&ip6=...]",
                                                     )
                                                     Log.w(
                                                         "QRScanner",
-                                                        "Received: ${scrubLogValue(qrCode)}",
+                                                        "Received: ${scrubLogValue(safeQrForLog)}",
                                                     )
                                                     onScanStatus(
                                                         context.getString(

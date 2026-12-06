@@ -235,17 +235,17 @@ class PairingE2eTest {
             throw AssertionError(
                 "The pairing_url extra is required: a v2 pairing cannot be started from " +
                     "pairing_host/pairing_port alone, because those carry neither the QR " +
-                    "session id (sid) nor the Client ephemeral public key (pk) the handshake " +
-                    "must pin. Pass -e pairing_url \"tapauth://pair?v=2&sid=<32 hex>&pk=<64 hex>" +
-                    "[&p=…&ip4=…&ip6=…]\".",
+                    "session id (sid), the Client ephemeral public key (pk), nor the optical " +
+                    "PSK (k). Pass -e pairing_url \"tapauth://pair?v=2&sid=<32 hex>&pk=<64 hex>" +
+                    "&k=<64 hex>[&p=…&ip4=…&ip6=…]\".",
             )
         }
         val parsed = PairingUrl.parse(raw)
         if (parsed == null) {
             throw AssertionError(
                 "pairing_url extra is not a well-formed v2 pairing URL " +
-                    "(expected tapauth://pair?v=2&sid=<32 hex>&pk=<64 hex>[&p=…&ip4=…&ip6=…]): " +
-                    raw,
+                    "(expected tapauth://pair?v=2&sid=<32 hex>&pk=<64 hex>&k=<64 hex>[&p=…&ip4=…&ip6=…]): " +
+                    PairingUrl.redactForLog(raw),
             )
         }
         return parsed

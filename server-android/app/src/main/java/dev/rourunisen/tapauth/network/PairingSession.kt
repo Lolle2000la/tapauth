@@ -420,9 +420,15 @@ class PairingSession(
                 DEFAULT_SERVER_NAME
             }
 
-        // Construction throws when the QR session id or the identity key is unusable; that failure
-        // reaches runSession's handler exactly as the old handle-create failure did.
-        val session = CryptoPairingSession(sessionId, identity.privateKey, serverName)
+        // Construction throws when the QR session id, optical PSK, or identity key is unusable;
+        // that failure reaches runSession's handler exactly as the old handle-create failure did.
+        val pskBytes = pairingUrl.pairingPskBytes()
+        val session =
+            try {
+                CryptoPairingSession(sessionId, pskBytes, identity.privateKey, serverName)
+            } finally {
+                pskBytes.fill(0)
+            }
         synchronized(sessionLock) { pairingSession = session }
 
         val init = session.createInit()

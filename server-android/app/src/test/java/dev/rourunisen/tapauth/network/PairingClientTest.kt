@@ -27,6 +27,7 @@ class PairingClientTest {
             version = 2,
             sessionId = "00112233445566778899aabbccddeeff",
             publicKey = "ab".repeat(32),
+            pairingPsk = "cd".repeat(32),
             port = 36692,
             ipv4 = ipv4,
             ipv6 = ipv6,

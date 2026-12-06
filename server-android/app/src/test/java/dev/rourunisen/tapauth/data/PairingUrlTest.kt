@@ -4,6 +4,7 @@ import com.google.gson.JsonParser
 import java.io.File
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -14,6 +15,7 @@ class PairingUrlTest {
     // 32 hex chars (16 bytes) and 64 hex chars (32 bytes), as a v2 QR code carries them.
     private val sessionId = "00112233445566778899aabbccddeeff"
     private val publicKey = "ab".repeat(32)
+    private val pairingPsk = "cd".repeat(32)
 
     private val sessionIdBytes =
         byteArrayOf(
@@ -36,10 +38,10 @@ class PairingUrlTest {
         )
 
     @Test
-    fun testParsesAllSixFields() {
+    fun testParsesAllSevenFields() {
         val parsed =
             PairingUrl.parse(
-                "tapauth://pair?v=2&sid=$sessionId&pk=$publicKey&p=36692" +
+                "tapauth://pair?v=2&sid=$sessionId&pk=$publicKey&k=$pairingPsk&p=36692" +
                     "&ip4=192.168.1.5&ip6=fe80::1",
             )
 
@@ -47,6 +49,7 @@ class PairingUrlTest {
         assertEquals(2, parsed!!.version)
         assertEquals(sessionId, parsed.sessionId)
         assertEquals(publicKey, parsed.publicKey)
+        assertEquals(pairingPsk, parsed.pairingPsk)
         assertEquals(36692, parsed.port)
         assertEquals("192.168.1.5", parsed.ipv4)
         assertEquals("fe80::1", parsed.ipv6)
@@ -55,29 +58,50 @@ class PairingUrlTest {
     @Test
     fun testVersionOneRejected() {
         assertNull(
-            PairingUrl.parse("tapauth://pair?v=1&sid=$sessionId&pk=$publicKey&p=36692"),
+            PairingUrl.parse(
+                "tapauth://pair?v=1&sid=$sessionId&pk=$publicKey&k=$pairingPsk&p=36692",
+            ),
         )
     }
 
     @Test
     fun testMissingVersionRejected() {
-        assertNull(PairingUrl.parse("tapauth://pair?sid=$sessionId&pk=$publicKey&p=36692"))
+        assertNull(
+            PairingUrl.parse(
+                "tapauth://pair?sid=$sessionId&pk=$publicKey&k=$pairingPsk&p=36692",
+            ),
+        )
     }
 
     @Test
     fun testWrongSchemeRejected() {
-        assertNull(PairingUrl.parse("https://pair?v=2&sid=$sessionId&pk=$publicKey&p=36692"))
+        assertNull(
+            PairingUrl.parse(
+                "https://pair?v=2&sid=$sessionId&pk=$publicKey&k=$pairingPsk&p=36692",
+            ),
+        )
         assertNull(PairingUrl.parse("tapauth://pair"))
     }
 
     @Test
     fun testMissingSessionIdRejected() {
-        assertNull(PairingUrl.parse("tapauth://pair?v=2&pk=$publicKey&p=36692"))
+        assertNull(
+            PairingUrl.parse("tapauth://pair?v=2&pk=$publicKey&k=$pairingPsk&p=36692"),
+        )
     }
 
     @Test
     fun testMissingPublicKeyRejected() {
-        assertNull(PairingUrl.parse("tapauth://pair?v=2&sid=$sessionId&p=36692"))
+        assertNull(
+            PairingUrl.parse("tapauth://pair?v=2&sid=$sessionId&k=$pairingPsk&p=36692"),
+        )
+    }
+
+    @Test
+    fun testMissingPairingPskRejected() {
+        assertNull(
+            PairingUrl.parse("tapauth://pair?v=2&sid=$sessionId&pk=$publicKey&p=36692"),
+        )
     }
 
     @Test
@@ -86,9 +110,11 @@ class PairingUrlTest {
         val longSid = sessionId + "00" // 34 hex chars
         val nonHexSid = sessionId.dropLast(2) + "zz" // 32 chars, not hex
 
-        assertNull(PairingUrl.parse("tapauth://pair?v=2&sid=$shortSid&pk=$publicKey"))
-        assertNull(PairingUrl.parse("tapauth://pair?v=2&sid=$longSid&pk=$publicKey"))
-        assertNull(PairingUrl.parse("tapauth://pair?v=2&sid=$nonHexSid&pk=$publicKey"))
+        assertNull(PairingUrl.parse("tapauth://pair?v=2&sid=$shortSid&pk=$publicKey&k=$pairingPsk"))
+        assertNull(PairingUrl.parse("tapauth://pair?v=2&sid=$longSid&pk=$publicKey&k=$pairingPsk"))
+        assertNull(
+            PairingUrl.parse("tapauth://pair?v=2&sid=$nonHexSid&pk=$publicKey&k=$pairingPsk"),
+        )
     }
 
     @Test
@@ -97,32 +123,64 @@ class PairingUrlTest {
         val longPk = publicKey + "00" // 66 hex chars
         val nonHexPk = publicKey.dropLast(2) + "zz" // 64 chars, not hex
 
-        assertNull(PairingUrl.parse("tapauth://pair?v=2&sid=$sessionId&pk=$shortPk"))
-        assertNull(PairingUrl.parse("tapauth://pair?v=2&sid=$sessionId&pk=$longPk"))
-        assertNull(PairingUrl.parse("tapauth://pair?v=2&sid=$sessionId&pk=$nonHexPk"))
+        assertNull(PairingUrl.parse("tapauth://pair?v=2&sid=$sessionId&pk=$shortPk&k=$pairingPsk"))
+        assertNull(PairingUrl.parse("tapauth://pair?v=2&sid=$sessionId&pk=$longPk&k=$pairingPsk"))
+        assertNull(
+            PairingUrl.parse("tapauth://pair?v=2&sid=$sessionId&pk=$nonHexPk&k=$pairingPsk"),
+        )
+    }
+
+    @Test
+    fun testMalformedPairingPskRejected() {
+        val shortPsk = pairingPsk.dropLast(1) // 63 hex chars
+        val longPsk = pairingPsk + "0" // 65 hex chars
+        val nonHexPsk = pairingPsk.dropLast(2) + "zz" // 64 chars, not hex
+
+        assertNull(PairingUrl.parse("tapauth://pair?v=2&sid=$sessionId&pk=$publicKey&k=$shortPsk"))
+        assertNull(PairingUrl.parse("tapauth://pair?v=2&sid=$sessionId&pk=$publicKey&k=$longPsk"))
+        assertNull(
+            PairingUrl.parse("tapauth://pair?v=2&sid=$sessionId&pk=$publicKey&k=$nonHexPsk"),
+        )
     }
 
     @Test
     fun testAllZeroPublicKeyRejected() {
-        // An all-zero `pk` is the "skip the constant-time QR comparison" sentinel that
-        // `pairingVerifyResponse` understands, so a scanned QR must not be able to request it.
         val allZeroPk = "0".repeat(64)
 
-        assertNull(PairingUrl.parse("tapauth://pair?v=2&sid=$sessionId&pk=$allZeroPk"))
         assertNull(
-            PairingUrl.parse("tapauth://pair?v=2&sid=$sessionId&pk=$allZeroPk&p=36692"),
+            PairingUrl.parse("tapauth://pair?v=2&sid=$sessionId&pk=$allZeroPk&k=$pairingPsk"),
+        )
+        assertNull(
+            PairingUrl.parse(
+                "tapauth://pair?v=2&sid=$sessionId&pk=$allZeroPk&k=$pairingPsk&p=36692",
+            ),
         )
 
-        // A single non-zero nibble is a real key again, so the rejection is exactly the sentinel.
         assertNotNull(
-            PairingUrl.parse("tapauth://pair?v=2&sid=$sessionId&pk=${"0".repeat(63)}1&p=36692"),
+            PairingUrl.parse(
+                "tapauth://pair?v=2&sid=$sessionId&pk=${"0".repeat(63)}1&k=$pairingPsk&p=36692",
+            ),
+        )
+    }
+
+    @Test
+    fun testAllZeroPairingPskRejected() {
+        val allZeroPsk = "0".repeat(64)
+        assertNull(
+            PairingUrl.parse("tapauth://pair?v=2&sid=$sessionId&pk=$publicKey&k=$allZeroPsk"),
+        )
+        assertNotNull(
+            PairingUrl.parse(
+                "tapauth://pair?v=2&sid=$sessionId&pk=$publicKey&k=${"0".repeat(63)}1",
+            ),
         )
     }
 
     @Test
     fun testAbsentPortYieldsNullPort() {
         // BLE-only pairing: no UDP endpoint in the QR code.
-        val parsed = PairingUrl.parse("tapauth://pair?v=2&sid=$sessionId&pk=$publicKey")
+        val parsed =
+            PairingUrl.parse("tapauth://pair?v=2&sid=$sessionId&pk=$publicKey&k=$pairingPsk")
 
         assertNotNull(parsed)
         assertNull(parsed!!.port)
@@ -132,7 +190,10 @@ class PairingUrlTest {
 
     @Test
     fun testAbsentAddressesParse() {
-        val parsed = PairingUrl.parse("tapauth://pair?v=2&sid=$sessionId&pk=$publicKey&p=36692")
+        val parsed =
+            PairingUrl.parse(
+                "tapauth://pair?v=2&sid=$sessionId&pk=$publicKey&k=$pairingPsk&p=36692",
+            )
 
         assertNotNull(parsed)
         assertEquals(36692, parsed!!.port)
@@ -142,19 +203,29 @@ class PairingUrlTest {
 
     @Test
     fun testOutOfRangePortRejected() {
-        // Port 0 is not a valid UDP endpoint
-        assertNull(PairingUrl.parse("tapauth://pair?v=2&sid=$sessionId&pk=$publicKey&p=0"))
-        // Port 70000 exceeds 65535
-        assertNull(PairingUrl.parse("tapauth://pair?v=2&sid=$sessionId&pk=$publicKey&p=70000"))
-        // Non-numeric port must be rejected
-        assertNull(PairingUrl.parse("tapauth://pair?v=2&sid=$sessionId&pk=$publicKey&p=abc"))
+        assertNull(
+            PairingUrl.parse(
+                "tapauth://pair?v=2&sid=$sessionId&pk=$publicKey&k=$pairingPsk&p=0",
+            ),
+        )
+        assertNull(
+            PairingUrl.parse(
+                "tapauth://pair?v=2&sid=$sessionId&pk=$publicKey&k=$pairingPsk&p=70000",
+            ),
+        )
+        assertNull(
+            PairingUrl.parse(
+                "tapauth://pair?v=2&sid=$sessionId&pk=$publicKey&k=$pairingPsk&p=abc",
+            ),
+        )
     }
 
     @Test
     fun testPercentEncodedValuesDecoded() {
         val parsed =
             PairingUrl.parse(
-                "tapauth://pair?v=2&sid=$sessionId&pk=$publicKey&p=36692&ip6=fe80%3A%3A1",
+                "tapauth://pair?v=2&sid=$sessionId&pk=$publicKey&k=$pairingPsk&p=36692" +
+                    "&ip6=fe80%3A%3A1",
             )
 
         assertNotNull(parsed)
@@ -163,54 +234,81 @@ class PairingUrlTest {
 
     @Test
     fun testSessionIdBytesRoundTripHex() {
-        val parsed = PairingUrl.parse("tapauth://pair?v=2&sid=$sessionId&pk=$publicKey")
+        val parsed =
+            PairingUrl.parse("tapauth://pair?v=2&sid=$sessionId&pk=$publicKey&k=$pairingPsk")
 
         assertNotNull(parsed)
         assertArrayEquals(sessionIdBytes, parsed!!.sessionIdBytes())
     }
 
     @Test
-    fun testPublicKeyBytesRoundTripHex() {
-        val parsed = PairingUrl.parse("tapauth://pair?v=2&sid=$sessionId&pk=$publicKey")
+    fun testPublicKeyAndPairingPskBytesRoundTripHex() {
+        val parsed =
+            PairingUrl.parse("tapauth://pair?v=2&sid=$sessionId&pk=$publicKey&k=$pairingPsk")
 
         assertNotNull(parsed)
         assertArrayEquals(ByteArray(32) { 0xab.toByte() }, parsed!!.publicKeyBytes())
+        assertArrayEquals(ByteArray(32) { 0xcd.toByte() }, parsed.pairingPskBytes())
     }
 
-    /**
-     * A repeated key is refused rather than resolved first-wins (the rule this parser used to have)
-     * or last-wins (the rule the Rust parser had).
-     *
-     * The defect this catches: one sticker pinning a different `pk` or `sid` on the phone than on
-     * the desktop, because each side quietly kept a different duplicate.
-     */
+    @Test
+    fun testToStringAndRedactForLogHidePairingPsk() {
+        val url =
+            "tapauth://pair?v=2&sid=$sessionId&pk=$publicKey&k=$pairingPsk&p=36692&ip4=1.2.3.4"
+        val parsed = PairingUrl.parse(url)!!
+        assertFalse(parsed.toString().contains(pairingPsk))
+        assertTrue(parsed.toString().contains("pairingPsk=<redacted>"))
+
+        val redacted = PairingUrl.redactForLog(url)
+        assertFalse(redacted.contains(pairingPsk))
+        assertTrue(redacted.contains("&k=<redacted>&p=36692"))
+
+        val encodedKeyUrl =
+            "tapauth://pair?v=2&sid=$sessionId&pk=$publicKey&%6b=$pairingPsk&p=36692"
+        val redactedEncoded = PairingUrl.redactForLog(encodedKeyUrl)
+        assertFalse(redactedEncoded.contains(pairingPsk))
+        assertTrue(redactedEncoded.contains("&%6b=<redacted>&p=36692"))
+
+        assertEquals("not-a-query", PairingUrl.redactForLog("not-a-query"))
+    }
+
+    /** A repeated key is refused rather than resolved first-wins or last-wins. */
     @Test
     fun testDuplicateKeyRejected() {
         assertNull(
             PairingUrl.parse(
-                "tapauth://pair?v=2&sid=$sessionId&pk=$publicKey&pk=${"0".repeat(63)}1",
+                "tapauth://pair?v=2&sid=$sessionId&pk=$publicKey&pk=${"0".repeat(63)}1" +
+                    "&k=$pairingPsk",
             ),
         )
         assertNull(
-            PairingUrl.parse("tapauth://pair?v=2&sid=$sessionId&sid=$sessionId&pk=$publicKey"),
+            PairingUrl.parse(
+                "tapauth://pair?v=2&sid=$sessionId&pk=$publicKey&k=$pairingPsk" +
+                    "&k=${"0".repeat(63)}1",
+            ),
         )
-        assertNull(PairingUrl.parse("tapauth://pair?v=2&v=2&sid=$sessionId&pk=$publicKey"))
         assertNull(
-            PairingUrl.parse("tapauth://pair?v=2&sid=$sessionId&pk=$publicKey&serial=1&serial=2"),
+            PairingUrl.parse(
+                "tapauth://pair?v=2&sid=$sessionId&sid=$sessionId&pk=$publicKey&k=$pairingPsk",
+            ),
+        )
+        assertNull(
+            PairingUrl.parse(
+                "tapauth://pair?v=2&v=2&sid=$sessionId&pk=$publicKey&k=$pairingPsk",
+            ),
+        )
+        assertNull(
+            PairingUrl.parse(
+                "tapauth://pair?v=2&sid=$sessionId&pk=$publicKey&k=$pairingPsk&serial=1&serial=2",
+            ),
         )
     }
 
-    /**
-     * The 512-byte cap, measured in UTF-8 bytes exactly as `MAX_PAIRING_URL_LEN` measures it.
-     *
-     * The defect this catches: a cap compared against `String.length`, which is UTF-16 code units —
-     * 300 two-byte characters are 429 `length` but 729 bytes, so a URL the desktop refuses would be
-     * accepted here.
-     */
+    /** The 512-byte cap, measured in UTF-8 bytes exactly as `MAX_PAIRING_URL_LEN` measures it. */
     @Test
     fun testOverlongUrlRejected() {
-        val base = "tapauth://pair?v=2&sid=$sessionId&pk=$publicKey&note="
-        assertEquals(129, base.length)
+        val base = "tapauth://pair?v=2&sid=$sessionId&pk=$publicKey&k=$pairingPsk&note="
+        assertEquals(196, base.length)
 
         val atCap = base + "x".repeat(512 - base.length)
         assertEquals(512, atCap.toByteArray(Charsets.UTF_8).size)
@@ -226,81 +324,64 @@ class PairingUrlTest {
         assertNull(PairingUrl.parse(wide))
     }
 
-    /**
-     * A `%` that does not introduce two ASCII hex digits makes the URL invalid; it is never a
-     * literal `%` and `%FF` is never decoded to `ÿ`.
-     *
-     * The defect this catches: passthrough of a broken escape (the old decoder appended it
-     * verbatim) and Latin-1 decoding of a high escape, both of which the Rust parser refuses — so
-     * the same QR was valid on one side of the wire only.
-     */
     @Test
     fun testMalformedPercentEscapeRejected() {
         for (bad in listOf("%", "%2", "%zz", "%2G", "%FF", "%C3%A9")) {
             assertNull(
                 "escape '$bad' must be refused",
-                PairingUrl.parse("tapauth://pair?v=2&sid=$sessionId&pk=$publicKey&ip6=fe80$bad"),
+                PairingUrl.parse(
+                    "tapauth://pair?v=2&sid=$sessionId&pk=$publicKey&k=$pairingPsk&ip6=fe80$bad",
+                ),
             )
         }
-        // A malformed escape in a key the parser does not use is still malformed.
-        assertNull(PairingUrl.parse("tapauth://pair?v=2&sid=$sessionId&pk=$publicKey&x=%zz"))
+        assertNull(
+            PairingUrl.parse(
+                "tapauth://pair?v=2&sid=$sessionId&pk=$publicKey&k=$pairingPsk&x=%zz",
+            ),
+        )
     }
 
-    /**
-     * `p` is decimal ASCII digits only, inside `1..=65535`.
-     *
-     * The defect this catches: `toIntOrNull` accepts a leading `+` and any Unicode digit (`٣٦٦٩٢`
-     * is 36692 to it), so a port Rust refuses would be accepted here.
-     */
     @Test
     fun testPortMustBeAsciiDigits() {
         for (port in listOf("+36692", "٣٦٦٩٢", "3 6692", "0x8f54")) {
             assertNull(
                 "port '$port' must be refused",
-                PairingUrl.parse("tapauth://pair?v=2&sid=$sessionId&pk=$publicKey&p=$port"),
+                PairingUrl.parse(
+                    "tapauth://pair?v=2&sid=$sessionId&pk=$publicKey&k=$pairingPsk&p=$port",
+                ),
             )
         }
     }
 
-    /**
-     * A `sid`/`pk` written in Unicode digits is refused, not parsed.
-     *
-     * The defect this catches: `digitToIntOrNull(16)` accepts `０` as 0 while `toInt(16)` in
-     * `hexToBytes` throws on it, so the old check let such a QR through `parse` and failed later,
-     * inside the pairing flow instead of at the scanner.
-     */
     @Test
     fun testNonAsciiHexRejected() {
         assertNull(
-            PairingUrl.parse("tapauth://pair?v=2&sid=$sessionId&pk=${"０".repeat(64)}"),
+            PairingUrl.parse(
+                "tapauth://pair?v=2&sid=$sessionId&pk=${"０".repeat(64)}&k=$pairingPsk",
+            ),
         )
         assertNull(
-            PairingUrl.parse("tapauth://pair?v=2&sid=${"０".repeat(32)}&pk=$publicKey"),
+            PairingUrl.parse(
+                "tapauth://pair?v=2&sid=${"０".repeat(32)}&pk=$publicKey&k=$pairingPsk",
+            ),
+        )
+        assertNull(
+            PairingUrl.parse(
+                "tapauth://pair?v=2&sid=$sessionId&pk=$publicKey&k=${"０".repeat(64)}",
+            ),
         )
     }
 
-    /**
-     * A present-but-empty `ip4`/`ip6` is malformed, not an absent address.
-     *
-     * The defect this catches: `ip4=` becoming `ipv4 = null`, which the Rust parser refuses as an
-     * invalid address, so the two sides disagreed about the same URL.
-     */
     @Test
     fun testEmptyAddressValuesRejected() {
-        assertNull(PairingUrl.parse("tapauth://pair?v=2&sid=$sessionId&pk=$publicKey&ip4="))
-        assertNull(PairingUrl.parse("tapauth://pair?v=2&sid=$sessionId&pk=$publicKey&ip6="))
+        assertNull(
+            PairingUrl.parse("tapauth://pair?v=2&sid=$sessionId&pk=$publicKey&k=$pairingPsk&ip4="),
+        )
+        assertNull(
+            PairingUrl.parse("tapauth://pair?v=2&sid=$sessionId&pk=$publicKey&k=$pairingPsk&ip6="),
+        )
     }
 
-    /**
-     * `ip4`/`ip6` must be the IP literals `PairingInfo::parse` reads them as, and an accepted one
-     * is kept in the canonical text Rust renders.
-     *
-     * The defect this catches: the phone accepting an `ip4`/`ip6` that is not an address at all — a
-     * hostname, or a zone-id form — so a QR the desktop refuses becomes a pairing URL here and the
-     * session opens against an endpoint the desktop never advertised. The last two assertions catch
-     * the other half: keeping the verbatim text, so the fully expanded and the compressed spelling
-     * of one address reach the transport as two different strings.
-     */
     @Test
     fun testAddressFieldsMustBeIpLiterals() {
         for (bad in
@@ -313,70 +394,66 @@ class PairingUrlTest {
             )) {
             assertNull(
                 "ip4 '$bad' must be refused",
-                PairingUrl.parse("tapauth://pair?v=2&sid=$sessionId&pk=$publicKey&ip4=$bad"),
+                PairingUrl.parse(
+                    "tapauth://pair?v=2&sid=$sessionId&pk=$publicKey&k=$pairingPsk&ip4=$bad",
+                ),
             )
         }
-        // `%25` is a literal `%`, so the zone id reaches the address check instead of failing the
-        // percent-escape check first.
         for (bad in listOf("example.com", "fe80::1%25eth0", "[::1]", "1:2:3:4:5:6:7:8:9")) {
             assertNull(
                 "ip6 '$bad' must be refused",
-                PairingUrl.parse("tapauth://pair?v=2&sid=$sessionId&pk=$publicKey&ip6=$bad"),
+                PairingUrl.parse(
+                    "tapauth://pair?v=2&sid=$sessionId&pk=$publicKey&k=$pairingPsk&ip6=$bad",
+                ),
             )
         }
 
-        // The accepted spellings of one address all yield the one canonical value.
         val compressed =
-            PairingUrl.parse("tapauth://pair?v=2&sid=$sessionId&pk=$publicKey&ip6=2001:db8::1")
+            PairingUrl.parse(
+                "tapauth://pair?v=2&sid=$sessionId&pk=$publicKey&k=$pairingPsk&ip6=2001:db8::1",
+            )
         val expanded =
             PairingUrl.parse(
-                "tapauth://pair?v=2&sid=$sessionId&pk=$publicKey" +
+                "tapauth://pair?v=2&sid=$sessionId&pk=$publicKey&k=$pairingPsk" +
                     "&ip6=2001:0db8:0000:0000:0000:0000:0000:0001",
             )
         assertEquals("2001:db8::1", compressed!!.ipv6)
         assertEquals("2001:db8::1", expanded!!.ipv6)
 
-        val ipv4 = PairingUrl.parse("tapauth://pair?v=2&sid=$sessionId&pk=$publicKey&ip4=1.2.3.4")
+        val ipv4 =
+            PairingUrl.parse(
+                "tapauth://pair?v=2&sid=$sessionId&pk=$publicKey&k=$pairingPsk&ip4=1.2.3.4",
+            )
         assertEquals("1.2.3.4", ipv4!!.ipv4)
     }
 
-    /** An unknown key is ignored, so a future extension stays forward-compatible. */
     @Test
     fun testUnknownQueryKeyIgnored() {
         val parsed =
             PairingUrl.parse(
-                "tapauth://pair?v=2&sid=$sessionId&pk=$publicKey&p=36692&serial=9f",
+                "tapauth://pair?v=2&sid=$sessionId&pk=$publicKey&k=$pairingPsk" +
+                    "&p=36692&serial=9f",
             )
 
         assertNotNull(parsed)
         assertEquals(36692, parsed!!.port)
     }
 
-    /**
-     * A query pair must be `key=value`, with no second `=` in the value.
-     *
-     * The defect this catches: a pair without `=` being skipped (the old `if (pair.isEmpty())
-     * continue`) or a value truncated at its first `=`, both of which the Rust parser refuses.
-     */
     @Test
     fun testMalformedPairRejected() {
-        assertNull(PairingUrl.parse("tapauth://pair?v=2&sid$sessionId&pk=$publicKey"))
-        assertNull(PairingUrl.parse("tapauth://pair?v=2&sid=$sessionId&pk=$publicKey&"))
-        assertNull(PairingUrl.parse("tapauth://pair?v=2&sid=$sessionId&pk=$publicKey&p=36=692"))
+        assertNull(
+            PairingUrl.parse("tapauth://pair?v=2&sid$sessionId&pk=$publicKey&k=$pairingPsk"),
+        )
+        assertNull(
+            PairingUrl.parse("tapauth://pair?v=2&sid=$sessionId&pk=$publicKey&k=$pairingPsk&"),
+        )
+        assertNull(
+            PairingUrl.parse(
+                "tapauth://pair?v=2&sid=$sessionId&pk=$publicKey&k=$pairingPsk&p=36=692",
+            ),
+        )
     }
 
-    /**
-     * Every case of the file both parsers are pinned to, including the duplicate keys, the port and
-     * key-length boundaries, the percent-escape failures and the length cap.
-     *
-     * The defect this catches: this parser drifting from `PairingInfo::parse` — the desktop
-     * generates the QR the phone scans, so any disagreement is either a pairing that cannot start
-     * or one where the two sides believe different values.
-     *
-     * The case count is asserted exactly, not as a lower bound: a bound would let the file lose
-     * whole groups (every duplicate case, say) while staying green. Adding a vector means bumping
-     * this number and `test_pairing_url_vectors_are_honoured`'s together.
-     */
     @Test
     fun testSharedVectorsAreHonoured() {
         assertTrue(
@@ -407,6 +484,7 @@ class PairingUrlTest {
             assertNotNull("vector '$name' must parse: $url", parsed)
             assertEquals("vector '$name' sid", case.get("sid").asString, parsed!!.sessionId)
             assertEquals("vector '$name' pk", case.get("pk").asString, parsed.publicKey)
+            assertEquals("vector '$name' k", case.get("k").asString, parsed.pairingPsk)
             val port = case.get("port")
             if (port.isJsonNull) {
                 assertNull("vector '$name' port", parsed.port)
@@ -429,16 +507,9 @@ class PairingUrlTest {
     }
 
     private companion object {
-        /**
-         * The shared vector file, named relative to this module's Gradle test working directory
-         * (`server-android/app`, the default for a `Test` task, so `../../` is the repository
-         * root). Deliberately not wired through a Gradle `sourceSets` entry: the file belongs to
-         * `shared/`, and the Rust test reads the very same file with `include_str!`. Nothing
-         * declares that working directory, so the path resolves only because of it.
-         */
         val VECTORS_FILE = File("../../shared/testdata/pairing_url_vectors.json")
 
         /** Must equal `EXPECTED_CASES` in `models.rs`; see [testSharedVectorsAreHonoured]. */
-        const val EXPECTED_VECTOR_CASES = 49
+        const val EXPECTED_VECTOR_CASES = 55
     }
 }
