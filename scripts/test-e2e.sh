@@ -2692,9 +2692,9 @@ caller_context_tokens() {
 # assert_caller_context_preview_readable: fail unless the daemon can read a
 # caller's `/proc/<pid>/cmdline` on this host.
 #
-# `command_preview` is the kernel's `cmdline` split on NUL
-# (tapauthd/src/caller_context.rs:304-310) and joined by single spaces
-# (:175; the IPC request has no command field), so the assertion below only
+# `command_preview` is the kernel's `cmdline` split on NUL with `argv[0]`
+# normalized to its basename (tapauthd/src/caller_context.rs) and joined by
+# single spaces (the IPC request has no command field), so the assertion below only
 # means something if the daemon can read that file. Only
 # `readlink(/proc/<pid>/exe)` is gated by `ptrace_may_access`:
 # `cmdline` is 0444 and `comm` 0644, world-readable across UIDs. The shipped unit
@@ -2890,7 +2890,7 @@ fi
 # fields on the phone itself, over this (UDP-only) transport.
 assert_caller_context_delivered "Phase 2 (UDP)" \
     "$CTX_SERVICE" "$CTX_PROCESS" \
-    "${CTX_CLI} pam-auth ${TEST_USER} 20 ${CTX_REQUEST_ID}"
+    "${CTX_PROCESS} pam-auth ${TEST_USER} 20 ${CTX_REQUEST_ID}"
 
 # ...and assert the grant came over the transport this phase left enabled.
 # `enable_ble = false` above is only a line in config.toml until a grant arrives
@@ -3368,7 +3368,7 @@ if authenticate_with_ble_retry "Bluetooth Low Energy (BLE) Authentication" "$CTX
         "Daemon reports the grant was delivered over BLE"
     assert_caller_context_delivered "Phase 3 (BLE)" \
         "$CTX_SERVICE" "$CTX_PROCESS" \
-        "${CTX_CLI} pam-auth ${TEST_USER} 30 ${CTX_REQUEST_ID}"
+        "${CTX_PROCESS} pam-auth ${TEST_USER} 30 ${CTX_REQUEST_ID}"
     echo "✅ Bluetooth Low Energy (BLE) Authentication PASSED!"
     phase_pass "3" "with UDP disabled, pam-auth returned OUTCOME=SUCCESS, the daemon attributed the grant to Ble, and the phone logged the v2 caller context for this request"
 else

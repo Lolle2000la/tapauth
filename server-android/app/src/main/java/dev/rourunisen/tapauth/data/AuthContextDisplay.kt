@@ -1,89 +1,229 @@
 package dev.rourunisen.tapauth.data
 
+import android.content.Context
+import dev.rourunisen.tapauth.R
+
 /**
- * Display strings built from an [AuthRequest] for the notification and both biometric prompts.
+ * Localized strings used to render authentication notifications and biometric prompts.
  *
- * Every input string here is untrusted: `commandPreview`, `processName` and `pamService` come from
- * the Client's signed-but-peer-chosen context, and `deviceName` is the peer-chosen
- * `client_hostname` from the provision payload, persisted verbatim at pairing time. Each part is
- * therefore re-sanitized with [ContextSanitizer] before it is rendered, so a Client cannot inject
- * terminal escapes, bidi overrides or additional prompt lines.
+ * Kept decoupled from [Context] inside [AuthContextDisplay.format] so formatting logic is directly
+ * testable on the JVM without Robolectric.
+ */
+data class AuthPromptStrings(
+    val promptTitle: String,
+    val polkitLabel: String,
+    val serviceLabel: (String) -> String,
+    val terminalTag: String,
+    val transportLocalNetwork: String,
+    val transportBluetooth: String,
+    val fromDeviceVia: (quotedDevice: String, transport: String) -> String,
+) {
+    companion object {
+        val ENGLISH_DEFAULTS =
+            AuthPromptStrings(
+                promptTitle = "Approve authentication",
+                polkitLabel = "System administration (polkit-1)",
+                serviceLabel = { service -> "Service: $service" },
+                terminalTag = "Terminal",
+                transportLocalNetwork = "Local Network",
+                transportBluetooth = "Bluetooth",
+                fromDeviceVia = { quotedDevice, transport -> "From $quotedDevice via $transport" },
+            )
+
+        fun from(context: Context): AuthPromptStrings =
+            AuthPromptStrings(
+                promptTitle = context.getString(R.string.auth_prompt_title),
+                polkitLabel = context.getString(R.string.auth_context_polkit),
+                serviceLabel = { service ->
+                    context.getString(R.string.auth_context_service, service)
+                },
+                terminalTag = context.getString(R.string.auth_context_terminal),
+                transportLocalNetwork = context.getString(R.string.auth_transport_local_network),
+                transportBluetooth = context.getString(R.string.auth_transport_bluetooth),
+                fromDeviceVia = { quotedDevice, transport ->
+                    context.getString(R.string.auth_from_device_via, quotedDevice, transport)
+                },
+            )
+    }
+}
+
+/**
+ * Unified presentation model shared by the notification and both biometric prompts so collapsed
+ * notifications, expanded notifications, and biometric sheets stay consistent and non-redundant.
+ */
+data class AuthPromptContent(
+    val identity: String,
+    val promptTitle: String,
+    val primaryAction: String,
+    val metadataLine: String,
+    val originLine: String,
+    val notificationSummary: String,
+    val expandedBody: String,
+)
+
+/**
+ * Builds sanitized, data-driven display strings from an [AuthRequest] without hardcoded PAM or
+ * process classification lists.
  *
- * Pure Kotlin (no Android types) so the strings are reachable from JVM unit tests.
+ * Every input string here is untrusted: `commandPreview`, `processName`, `pamService`, `username`,
+ * and `hostname` come from the Client's signed-but-peer-chosen context, and `deviceName` is the
+ * peer-chosen `client_hostname` persisted at pairing time. Each field is sanitized with
+ * [ContextSanitizer] before assembly so a Client cannot inject terminal escapes, bidi overrides, or
+ * additional prompt lines.
  */
 object AuthContextDisplay {
 
-    /** Byte budget for the secondary context line under the notification header. */
-    const val CONTEXT_LINE_MAX_BYTES = 128
-
-    /** Byte budget for the context paragraph inside the biometric prompt. */
-    const val PROMPT_CONTEXT_MAX_BYTES = 256
-
-    /** Byte budget for each identity string (`deviceName`, `username`, `hostname`). */
+    const val NOTIFICATION_SUMMARY_MAX_BYTES = 128
+    const val PRIMARY_ACTION_MAX_BYTES = 256
+    const val METADATA_MAX_BYTES = 128
     const val IDENTITY_MAX_BYTES = 64
 
-    private const val TTY_TAG = "tty"
     private const val CONTEXT_SEPARATOR = " · "
-
-    /** Delimiter wrapped around the untrusted device name in the prompt's device line. */
     private const val NAME_DELIMITER = "\""
+    private const val POLKIT_SERVICE = "polkit-1"
+    private val POLKIT_HELPER_NAMES = setOf("polkit-agent-helper-1", "polkit-agent-he")
 
-    /**
-     * Secondary context line rendered under the primary `username@hostname` header (§3.3).
-     *
-     * The Client's `command_preview`/`process_name`/`pam_service` are untrusted, so every part is
-     * re-sanitized with [ContextSanitizer] here and the assembled line is sanitized again — that
-     * bounds the whole line to [CONTEXT_LINE_MAX_BYTES] and re-adds the end ellipsis after the
-     * join.
-     *
-     * Degradation order: the command preview when present, otherwise `pamService · processName`;
-     * the `tty` indicator is prepended so truncation cannot hide it. Returns "" when the Client
-     * sent no context at all, in which case the caller renders nothing extra.
-     */
-    fun contextLine(request: AuthRequest): String = contextLine(request, CONTEXT_LINE_MAX_BYTES)
+    fun format(
+        request: AuthRequest,
+        strings: AuthPromptStrings = AuthPromptStrings.ENGLISH_DEFAULTS,
+    ): AuthPromptContent {
+        val username = ContextSanitizer.sanitize(request.username, IDENTITY_MAX_BYTES)
+        val hostname = ContextSanitizer.sanitize(request.hostname, IDENTITY_MAX_BYTES)
+        val identity = "$username@$hostname"
 
-    private fun contextLine(request: AuthRequest, maxBytes: Int): String {
-        val command = ContextSanitizer.sanitize(request.commandPreview, maxBytes)
-        val parts = ArrayList<String>(3)
-        if (command.isNotEmpty()) {
-            parts.add(command)
-        } else {
-            // Degrade to `pamService · processName` when the Client sent no command line.
-            val pamService = ContextSanitizer.sanitize(request.pamService)
-            val processName = ContextSanitizer.sanitize(request.processName)
-            if (pamService.isNotEmpty()) parts.add(pamService)
-            if (processName.isNotEmpty()) parts.add(processName)
+        val deviceName = ContextSanitizer.sanitize(request.deviceName, IDENTITY_MAX_BYTES)
+        val transportLabel =
+            when (request.transportType) {
+                TransportType.UDP -> strings.transportLocalNetwork
+                TransportType.BLE -> strings.transportBluetooth
+            }
+        val originLine = strings.fromDeviceVia(delimitName(deviceName), transportLabel)
+
+        val command = ContextSanitizer.sanitize(request.commandPreview, PRIMARY_ACTION_MAX_BYTES)
+        val pamService = ContextSanitizer.sanitize(request.pamService, IDENTITY_MAX_BYTES)
+        val processName = ContextSanitizer.sanitize(request.processName, IDENTITY_MAX_BYTES)
+
+        val primaryAction: String
+        val primaryToken: String
+        when {
+            command.isNotEmpty() -> {
+                primaryAction = command
+                primaryToken = command.substringBefore(' ')
+            }
+            pamService.equals(POLKIT_SERVICE, ignoreCase = true) -> {
+                primaryAction =
+                    ContextSanitizer.sanitize(strings.polkitLabel, PRIMARY_ACTION_MAX_BYTES)
+                primaryToken = POLKIT_SERVICE
+            }
+            pamService.isNotEmpty() -> {
+                primaryAction = pamService
+                primaryToken = pamService
+            }
+            processName.isNotEmpty() -> {
+                primaryAction = processName
+                primaryToken = processName
+            }
+            else -> {
+                primaryAction = ""
+                primaryToken = ""
+            }
         }
-        if (parts.isEmpty()) return ""
-        if (request.ttyPresent) parts.add(0, TTY_TAG)
-        return ContextSanitizer.sanitize(parts.joinToString(CONTEXT_SEPARATOR), maxBytes)
+
+        val metadataLine =
+            if (primaryAction.isEmpty()) {
+                ""
+            } else {
+                buildMetadataLine(
+                    command = command,
+                    pamService = pamService,
+                    processName = processName,
+                    primaryToken = primaryToken,
+                    ttyPresent = request.ttyPresent,
+                    strings = strings,
+                )
+            }
+
+        val notificationSummary =
+            if (primaryAction.isNotEmpty()) {
+                ContextSanitizer.sanitize(primaryAction, NOTIFICATION_SUMMARY_MAX_BYTES)
+            } else {
+                originLine
+            }
+
+        val footer =
+            if (metadataLine.isNotEmpty()) {
+                "$metadataLine$CONTEXT_SEPARATOR$originLine"
+            } else {
+                originLine
+            }
+        val expandedBody =
+            if (primaryAction.isNotEmpty()) {
+                "$primaryAction\n\n$footer"
+            } else {
+                originLine
+            }
+
+        return AuthPromptContent(
+            identity = identity,
+            promptTitle = strings.promptTitle,
+            primaryAction = primaryAction,
+            metadataLine = metadataLine,
+            originLine = originLine,
+            notificationSummary = notificationSummary,
+            expandedBody = expandedBody,
+        )
     }
 
-    /**
-     * Description shown by both biometric prompts: one sanitized context paragraph followed by the
-     * device/transport line that was already there. Both the in-app prompt and the
-     * notification-launched one render exactly this string, so they cannot drift apart.
-     *
-     * [AuthRequest.deviceName] is the peer-chosen hostname persisted at pairing time, so it is
-     * sanitized (and byte-bounded) here rather than trusted.
-     */
-    fun promptDescription(request: AuthRequest): String {
-        val deviceName = ContextSanitizer.sanitize(request.deviceName, IDENTITY_MAX_BYTES)
-        val deviceLine =
-            "From device: ${delimitName(deviceName)} via ${request.transportType.displayName}"
-        val contextText = contextLine(request, PROMPT_CONTEXT_MAX_BYTES)
-        return if (contextText.isEmpty()) deviceLine else "$contextText\n\n$deviceLine"
+    private fun buildMetadataLine(
+        command: String,
+        pamService: String,
+        processName: String,
+        primaryToken: String,
+        ttyPresent: Boolean,
+        strings: AuthPromptStrings,
+    ): String {
+        val isPolkitPrimary =
+            command.isEmpty() && pamService.equals(POLKIT_SERVICE, ignoreCase = true)
+        val primaryCmdBase = primaryToken.substringAfterLast('/')
+        val parts = mutableListOf<String>()
+
+        if (
+            pamService.isNotEmpty() &&
+                !isPolkitPrimary &&
+                !pamService.equals(primaryToken, ignoreCase = true) &&
+                !pamService.equals(primaryCmdBase, ignoreCase = true)
+        ) {
+            parts.add(strings.serviceLabel(pamService))
+        }
+
+        val redundantPolkitHelper =
+            isPolkitPrimary && POLKIT_HELPER_NAMES.any { it.equals(processName, ignoreCase = true) }
+        if (
+            processName.isNotEmpty() &&
+                !processName.equals(primaryToken, ignoreCase = true) &&
+                !processName.equals(primaryCmdBase, ignoreCase = true) &&
+                !processName.equals(pamService, ignoreCase = true) &&
+                !redundantPolkitHelper
+        ) {
+            parts.add(processName)
+        }
+
+        if (ttyPresent) {
+            parts.add(strings.terminalTag)
+        }
+
+        return if (parts.isEmpty()) {
+            ""
+        } else {
+            ContextSanitizer.sanitize(parts.joinToString(CONTEXT_SEPARATOR), METADATA_MAX_BYTES)
+        }
     }
 
     /**
      * Wrap the untrusted [name] in [NAME_DELIMITER], doubling any delimiter it contains.
      *
-     * The sanitizer collapses whitespace, so a peer-chosen name such as `"evil From device:
-     * admin-phone"` reaches the prompt with a whitespace-delimited copy of the trusted `From
-     * device:` label inside the value — on one line it then reads as a second device claim rather
-     * than as one odd name. The delimiters mark where the trusted part of the line ends and the
-     * peer's value begins; doubling an inner delimiter (the CSV/OCaml convention) keeps that
-     * boundary the only un-doubled pair, so a name cannot close it early either.
+     * Doubling an inner quote (the CSV/OCaml convention) keeps the outer pair the only un-doubled
+     * delimiter pair, so a peer-chosen name cannot close the quote early or forge a trusted label.
      */
     private fun delimitName(name: String): String =
         NAME_DELIMITER +

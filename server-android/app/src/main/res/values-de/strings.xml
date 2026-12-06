@@ -111,4 +111,15 @@
     <string name="settings_app_version">App-Version</string>
     <string name="settings_key_exchange">Schlüsselaustausch</string>
     <string name="settings_never">nie</string>
+
+    <!-- Authentifizierungsbenachrichtigung & -abfrage -->
+    <string name="auth_prompt_title">Authentifizierung bestätigen</string>
+    <string name="auth_action_approve">Genehmigen</string>
+    <string name="auth_action_deny">Ablehnen</string>
+    <string name="auth_context_polkit">Systemverwaltung (polkit-1)</string>
+    <string name="auth_context_service">Dienst: %1$s</string>
+    <string name="auth_context_terminal">Terminal</string>
+    <string name="auth_transport_local_network">Lokales Netzwerk</string>
+    <string name="auth_transport_bluetooth">Bluetooth</string>
+    <string name="auth_from_device_via">Von %1$s über %2$s</string>
 </resources>
