@@ -320,6 +320,7 @@ class CallerLogScrubGuardTest {
                 "commandPreview",
                 "allowedUsers",
                 "deviceName",
+                "displayName",
             )
 
         /** Functions whose arguments reach logcat already scrubbed. */

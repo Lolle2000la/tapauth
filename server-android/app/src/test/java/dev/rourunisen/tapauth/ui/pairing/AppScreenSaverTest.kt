@@ -4,8 +4,10 @@ import androidx.compose.runtime.saveable.SaverScope
 import dev.rourunisen.tapauth.AppScreen
 import dev.rourunisen.tapauth.data.PairingUrl
 import dev.rourunisen.tapauth.ui.navigation.AppScreenSaver
+import org.junit.After
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertNull
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
@@ -21,6 +23,11 @@ import org.junit.Test
 class AppScreenSaverTest {
 
     private val scope = SaverScope { true }
+
+    @After
+    fun tearDown() {
+        AppScreenSaver.clearInMemoryTokensForTest()
+    }
 
     private fun save(screen: AppScreen): Any? = with(AppScreenSaver) { scope.save(screen) }
 
@@ -60,22 +67,16 @@ class AppScreenSaverTest {
     }
 
     @Test
-    fun theSavedFormKeepsEveryPairingFieldInOrder() {
-        val saved = save(AppScreen.Pairing(fullUrl))
+    fun theSavedFormOmitsPairingSecrets() {
+        val saved = save(AppScreen.Pairing(fullUrl)) as List<*>
 
-        assertEquals(
-            listOf(
-                "pairing",
-                "2",
-                "00112233445566778899aabbccddeeff",
-                "1111111111111111111111111111111111111111111111111111111111111111",
-                fullUrl.pairingPsk,
-                "36692",
-                "192.168.1.20",
-                "fd00::1",
-            ),
-            saved,
-        )
+        assertEquals(2, saved.size)
+        assertEquals("pairing", saved[0])
+        val serialized = saved.joinToString("|")
+        assertFalse(serialized.contains(fullUrl.pairingPsk))
+        assertFalse(serialized.contains(fullUrl.sessionId))
+        assertFalse(serialized.contains(fullUrl.publicKey))
+        assertTrue((saved[1] as String).isNotBlank())
     }
 
     @Test
@@ -89,11 +90,11 @@ class AppScreenSaverTest {
     }
 
     @Test
-    fun aPairingRecordWithMissingFieldsRestoresToNothing() {
-        // One field short of the seven a `Pairing` screen saves: restoring a half-read screen would
-        // put the user on a pairing with an empty session id, so the saver refuses it instead.
-        assertNull(
-            AppScreenSaver.restore(listOf("pairing", "2", "00112233445566778899aabbccddeeff")),
-        )
+    fun clearedOrMissingTokenFallsBackToHome() {
+        val saved = save(AppScreen.Pairing(fullUrl))!!
+        AppScreenSaver.clearInMemoryTokensForTest()
+
+        assertEquals(AppScreen.Home, AppScreenSaver.restore(saved))
+        assertEquals(AppScreen.Home, AppScreenSaver.restore(listOf("pairing")))
     }
 }

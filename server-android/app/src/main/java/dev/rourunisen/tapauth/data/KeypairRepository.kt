@@ -20,7 +20,10 @@ import javax.crypto.spec.GCMParameterSpec
  * point and returns the two keys positionally as `[privateKey, publicKey]`, which this type keeps
  * named so callers cannot swap them.
  */
-data class ServerKeypair(val privateKey: ByteArray, val publicKey: ByteArray)
+data class ServerKeypair(val privateKey: ByteArray, val publicKey: ByteArray) {
+    override fun toString(): String =
+        "ServerKeypair(privateKey=<redacted>, publicKeySize=${publicKey.size})"
+}
 
 /**
  * Manages the server's Ed25519 keypair for signing authentication grants. The keypair is generated

@@ -278,13 +278,13 @@ class BlePairingClient(private val context: Context) {
                 return@withContext false
             }
             if (closed) return@withContext false
+            if (!hasPermissions()) return@withContext false
             val adapter = bluetoothAdapter() ?: return@withContext false
             if (!adapter.isEnabled) {
                 Log.w(TAG, "Bluetooth is off, cannot pair over BLE")
                 return@withContext false
             }
             val scanner = adapter.bluetoothLeScanner ?: return@withContext false
-            if (!hasPermissions()) return@withContext false
 
             val prepared = withTimeoutOrNull(timeoutMs) { prepare(scanner, advertisementId) }
             if (prepared != true) {

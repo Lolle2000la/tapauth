@@ -837,11 +837,11 @@ class PairingSession(
                 protocolVersion = PROTOCOL_VERSION,
             )
         deviceRepository.savePairedDevice(device)
-        // `displayName` was sanitized just above; `allowedUsers` holds the provisioning's raw
-        // `username` strings, so only that half still needs scrubbing.
+        // `displayName` was sanitized just above and `scrubLogValue` is applied to both fields for
+        // consistent log-injection hygiene.
         Log.i(
             TAG,
-            "Paired '$displayName' for user(s) ${scrubLogValue(allowedUsers.joinToString())}",
+            "Paired '${scrubLogValue(displayName)}' for user(s) ${scrubLogValue(allowedUsers.joinToString())}",
         )
         return device
     }

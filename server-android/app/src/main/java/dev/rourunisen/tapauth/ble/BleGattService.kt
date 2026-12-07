@@ -53,6 +53,7 @@ class BleGattService : Service() {
     companion object {
         private const val TAG = "BleGattService"
         private const val MAX_IN_FLIGHT_BLE_COMMANDS = 16
+        private const val CONNECT_GATT_WATCHDOG_MS = 15_000L
         // Use the global shared notification ID to avoid duplicate notifications
         private const val NOTIFICATION_ID =
             dev.rourunisen.tapauth.TapAuthApplication.FOREGROUND_NOTIFICATION_ID
@@ -205,6 +206,10 @@ class BleGattService : Service() {
     private val connectingOrConnectedDevices =
         java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 
+    // Watchdogs for pending connectGatt() attempts that never deliver onConnectionStateChange.
+    private val connectWatchdogs =
+        java.util.concurrent.ConcurrentHashMap<String, kotlinx.coroutines.Job>()
+
     /**
      * Per-connection serialized GATT operation state.
      *
@@ -309,6 +314,7 @@ class BleGattService : Service() {
     private val gattCallback =
         object : BluetoothGattCallback() {
             override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
+                connectWatchdogs.remove(gatt.device.address)?.cancel()
                 if (
                     status != BluetoothGatt.GATT_SUCCESS ||
                         newState == BluetoothProfile.STATE_DISCONNECTED
@@ -854,8 +860,22 @@ class BleGattService : Service() {
                 }
             if (gatt == null) {
                 connectingOrConnectedDevices.remove(device.address)
+            } else {
+                val address = device.address
+                connectWatchdogs.remove(address)?.cancel()
+                val watchdog = serviceScope.launch {
+                    delay(CONNECT_GATT_WATCHDOG_MS)
+                    if (connectWatchdogs[address] === coroutineContext[Job]) {
+                        connectWatchdogs.remove(address)
+                        Log.w(TAG, "connectGatt watchdog expired for $address; closing handle")
+                        connectingOrConnectedDevices.remove(address)
+                        disconnectGatt(gatt)
+                    }
+                }
+                connectWatchdogs[address] = watchdog
             }
         } catch (e: Exception) {
+            connectWatchdogs.remove(device.address)?.cancel()
             connectingOrConnectedDevices.remove(device.address)
             Log.e(TAG, "Failed to initiate connectGatt to ${device.address}: ${e.message}", e)
         }
@@ -1162,7 +1182,7 @@ class BleGattService : Service() {
                 return
             }
 
-            Log.d(TAG, "Temporal ID matched device: ${matchedDevice.displayName}")
+            Log.d(TAG, "Temporal ID matched device: ${scrubLogValue(matchedDevice.displayName)}")
 
             // Step 3: Decrypt the EncryptedPacket to get the WrapperMessage
             val wrapperMessageBytes =
@@ -1218,7 +1238,10 @@ class BleGattService : Service() {
         device: dev.rourunisen.tapauth.data.PairedDevice,
     ) {
         try {
-            Log.d(TAG, "Handling AuthenticationCancel via BLE from device: ${device.displayName}")
+            Log.d(
+                TAG,
+                "Handling AuthenticationCancel via BLE from device: ${scrubLogValue(device.displayName)}",
+            )
 
             // Verify the WrapperMessage signature before acting on the cancel: the request is
             // signed by the Client, so anything else is unauthenticated and must be ignored.
@@ -1329,7 +1352,7 @@ class BleGattService : Service() {
                     TAG,
                     "BLE pairing not authorized for user: ${scrubLogValue(authRequest.username)}",
                 )
-                Log.w(TAG, "  Device: ${matchedDevice.displayName}")
+                Log.w(TAG, "  Device: ${scrubLogValue(matchedDevice.displayName)}")
                 Log.w(
                     TAG,
                     "  Allowed users: ${scrubLogValue(matchedDevice.allowedUsers.joinToString())}",
@@ -1463,7 +1486,7 @@ class BleGattService : Service() {
             ) {
                 Log.w(
                     TAG,
-                    "Rate limiting BLE auth request from device: ${matchedDevice.displayName}",
+                    "Rate limiting BLE auth request from device: ${scrubLogValue(matchedDevice.displayName)}",
                 )
                 // No prompt, so nothing on this link has an answer coming: drop it rather than let
                 // the Client wait on a request that will never be answered.
@@ -1475,7 +1498,7 @@ class BleGattService : Service() {
             // covers the v2 signed WrapperMessage (no reconstruction of the signed bytes here).
             Log.d(
                 TAG,
-                "BLE signature verified for device: ${matchedDevice.displayName} (${matchedDevice.deviceId})",
+                "BLE signature verified for device: ${scrubLogValue(matchedDevice.displayName)} (${matchedDevice.deviceId})",
             )
 
             // A retry consumes its release only here, where the limiter has admitted it and the
@@ -2025,10 +2048,13 @@ class BleGattService : Service() {
 
         stopScanning()
 
-        // Disconnect all active connections
-        activeConnectionsByChallenge.values.forEach { gatt ->
-            disconnectGatt(gatt)
-        }
+        connectWatchdogs.values.forEach { it.cancel() }
+        connectWatchdogs.clear()
+
+        // Disconnect all active connections (both challenge-indexed and pre-challenge handles)
+        val handlesToClose =
+            (activeConnectionsByChallenge.values + gattConnections.activeKeys()).distinct()
+        handlesToClose.forEach { gatt -> disconnectGatt(gatt) }
         activeConnectionsByChallenge.clear()
         connectingOrConnectedDevices.clear()
         // Closed-handle tombstones live here too; the service is going away, so drop them.
@@ -2138,6 +2164,9 @@ internal class BleGattConnectionRegistry<K : Any, V : Any>(private val createSta
     fun forget(key: K) {
         states.remove(key)
     }
+
+    /** Snapshot of keys currently holding live state. */
+    fun activeKeys(): List<K> = states.keys.toList()
 
     /** Drop every state and every tombstone: the service that owned them is going away. */
     fun clear() {

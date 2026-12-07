@@ -4,6 +4,8 @@ import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.listSaver
 import dev.rourunisen.tapauth.AppScreen
 import dev.rourunisen.tapauth.data.PairingUrl
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 
 /** Screen tags for [AppScreenSaver]; the saved form is a plain `List<String>`. */
 private const val SAVED_HOME = "home"
@@ -16,21 +18,23 @@ private const val SAVED_DEVICE_LIST = "devices"
 
 private const val SAVED_SETTINGS = "settings"
 
-/**
- * Elements of a saved [AppScreen.Pairing]: tag, version, session id, key, psk, port, IPv4, IPv6.
- */
-private const val SAVED_PAIRING_FIELDS = 8
+private val inMemoryPairingUrls = ConcurrentHashMap<String, PairingUrl>()
+
+private fun restorePairingScreen(saved: List<String>): AppScreen {
+    val token = saved.getOrNull(1) ?: return AppScreen.Home
+    val url = inMemoryPairingUrls[token] ?: return AppScreen.Home
+    return AppScreen.Pairing(url)
+}
 
 /**
  * Saves the current screen across a configuration change, so a rotation keeps the user where they
  * were instead of dropping them back to [AppScreen.Home].
  *
- * [AppScreen.Pairing] carries a [PairingUrl], which is not `Parcelable`; it is saved field by field
- * and rebuilt on restore. Absent optional fields (`p`, `ip4`, `ip6`) are saved as empty strings.
- *
- * Every field matters: a dropped `sessionId` or `publicKey` would make the restored screen start a
- * fresh handshake against the desktop's live one, and a dropped `port`/`ip4`/`ip6` would silently
- * turn a network pairing into a BLE-only attempt. [AppScreenSaverTest] round-trips all of them.
+ * [AppScreen.Pairing] carries a [PairingUrl] with sensitive pairing secrets (`pairingPsk`,
+ * `sessionId`, `publicKey`). Rather than writing those secrets into Android's saved instance state
+ * `Bundle`, we retain the [PairingUrl] in an in-memory map keyed by a random token and persist only
+ * the token. Configuration changes within the same process restore the pairing screen intact;
+ * process death drops the in-memory map and safely returns [AppScreen.Home].
  */
 internal object AppScreenSaver :
     Saver<AppScreen, Any> by listSaver(
@@ -40,17 +44,11 @@ internal object AppScreenSaver :
                 AppScreen.Scanner -> listOf(SAVED_SCANNER)
                 AppScreen.DeviceList -> listOf(SAVED_DEVICE_LIST)
                 AppScreen.Settings -> listOf(SAVED_SETTINGS)
-                is AppScreen.Pairing ->
-                    listOf(
-                        SAVED_PAIRING,
-                        screen.url.version.toString(),
-                        screen.url.sessionId,
-                        screen.url.publicKey,
-                        screen.url.pairingPsk,
-                        screen.url.port?.toString().orEmpty(),
-                        screen.url.ipv4.orEmpty(),
-                        screen.url.ipv6.orEmpty(),
-                    )
+                is AppScreen.Pairing -> {
+                    val token = UUID.randomUUID().toString()
+                    inMemoryPairingUrls[token] = screen.url
+                    listOf(SAVED_PAIRING, token)
+                }
             }
         },
         restore = { saved ->
@@ -62,21 +60,8 @@ internal object AppScreenSaver :
                 else -> AppScreen.Home
             }
         },
-    )
-
-/** Rebuilds a saved [AppScreen.Pairing]; null (restore failed) falls back to [AppScreen.Home]. */
-private fun restorePairingScreen(saved: List<String>): AppScreen? {
-    if (saved.size != SAVED_PAIRING_FIELDS) return null
-    val version = saved[1].toIntOrNull() ?: return null
-    return AppScreen.Pairing(
-        PairingUrl(
-            version = version,
-            sessionId = saved[2],
-            publicKey = saved[3],
-            pairingPsk = saved[4],
-            port = saved[5].toIntOrNull(),
-            ipv4 = saved[6].ifEmpty { null },
-            ipv6 = saved[7].ifEmpty { null },
-        ),
-    )
+    ) {
+    internal fun clearInMemoryTokensForTest() {
+        inMemoryPairingUrls.clear()
+    }
 }

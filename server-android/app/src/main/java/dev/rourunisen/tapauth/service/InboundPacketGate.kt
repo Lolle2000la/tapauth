@@ -49,7 +49,12 @@ internal class InboundPacketGate(
             return false
         }
 
-        val deviceId = lookupTemporalId(temporalId)
+        val deviceId =
+            try {
+                lookupTemporalId(temporalId)
+            } catch (_: Exception) {
+                null
+            }
         if (deviceId == null) {
             if (invalidDropLogGate.shouldLog()) {
                 onDropLog("Invalid temporal ID, silently dropping packet (DoS mitigation)")

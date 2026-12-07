@@ -65,12 +65,13 @@ class TemporalIdCacheTest {
 
         val oldDevice = TemporalIdCache.CachedDevice("old-dev", byteArrayOf(1), 1)
         val newDevice = TemporalIdCache.CachedDevice("new-dev", byteArrayOf(2), 1)
+        var syncDevices: List<TemporalIdCache.CachedDevice> = emptyList()
 
         try {
             val cache =
                 TemporalIdCache(
                     scope = scope,
-                    loadDevicesSync = { emptyList() },
+                    loadDevicesSync = { syncDevices },
                     loadDevicesSuspend = {
                         loadCalls += 1
                         if (loadCalls == 1) {
@@ -101,8 +102,42 @@ class TemporalIdCacheTest {
             assertEquals(Pair(true, "new-dev"), cache.isValidTemporalId(fakeId(2, 500L)))
             assertFalse(cache.isValidTemporalId(fakeId(1, 500L)).first)
 
+            // Even when sync loader still has a live device, stop() must stay durable.
+            syncDevices = listOf(newDevice)
             cache.stop()
             assertFalse(cache.isValidTemporalId(fakeId(2, 500L)).first)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun syncLoadFailureRetriesOnSubsequentPacketAndSucceeds() {
+        val scope = CoroutineScope(Dispatchers.Unconfined + SupervisorJob())
+        val device = TemporalIdCache.CachedDevice("dev-1", byteArrayOf(1, 2, 3), 1)
+        var attempts = 0
+        try {
+            val cache =
+                TemporalIdCache(
+                    scope = scope,
+                    loadDevicesSync = {
+                        attempts += 1
+                        if (attempts == 1) {
+                            throw IllegalStateException("corrupt prefs")
+                        }
+                        listOf(device)
+                    },
+                    loadDevicesSuspend = { listOf(device) },
+                    currentWindow = { 100L },
+                    deriveTemporalId = { csk, w, _ -> fakeId(csk[0], w) },
+                    registerDevicesChangedListener = {},
+                    unregisterDevicesChangedListener = {},
+                )
+
+            // First call catches the exception and drops cleanly without advancing window.
+            assertFalse(cache.isValidTemporalId(fakeId(1, 100L)).first)
+            // Next packet retries the sync load and succeeds.
+            assertEquals(Pair(true, "dev-1"), cache.isValidTemporalId(fakeId(1, 100L)))
         } finally {
             scope.cancel()
         }

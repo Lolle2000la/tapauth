@@ -63,6 +63,7 @@ internal constructor(
     )
 
     private val generation = AtomicLong(0)
+    @Volatile private var stopped = false
 
     // Maps temporal_id (hex string) -> client device ID
     @Volatile private var validIds = ConcurrentHashMap<String, String>()
@@ -105,12 +106,14 @@ internal constructor(
 
     fun start() {
         stop()
+        stopped = false
         registerDevicesChangedListener(devicesChangedListener)
         scope.launch { refreshDeviceList() }
         Log.d(TAG, "Started temporal ID cache")
     }
 
     fun stop() {
+        stopped = true
         generation.incrementAndGet()
         unregisterDevicesChangedListener(devicesChangedListener)
         synchronized(this) {
@@ -137,6 +140,10 @@ internal constructor(
             return Pair(false, null)
         }
 
+        if (stopped) {
+            return Pair(false, null)
+        }
+
         val idHex = temporalId.toHex()
         ensureCacheIsCurrent()
 
@@ -149,10 +156,12 @@ internal constructor(
     }
 
     private fun ensureCacheIsCurrent() {
+        if (stopped) return
         val window = currentWindow()
 
         if (window != lastComputedWindow || !devicesLoaded) {
             synchronized(this) {
+                if (stopped) return
                 if (window != lastComputedWindow || !devicesLoaded) {
                     recomputeCache(window)
                 }
@@ -161,13 +170,20 @@ internal constructor(
     }
 
     private fun recomputeCache(window: Long) {
+        if (stopped) return
         var devices = cachedDevices
         if (!devicesLoaded) {
             // Lazy-path reload: the first packet can arrive before start()'s initial
             // refreshDeviceList() completes, so load the paired devices here as well. Only a
             // successful load (or a refreshDeviceList() call) sets devicesLoaded; a load failure
             // returns early without advancing lastComputedWindow so the next packet retries.
-            devices = loadDevicesSync()
+            devices =
+                try {
+                    loadDevicesSync()
+                } catch (e: Exception) {
+                    Log.w(TAG, "Failed to load paired devices for temporal ID cache", e)
+                    return
+                }
             cachedDevices = devices
             devicesLoaded = true
         }

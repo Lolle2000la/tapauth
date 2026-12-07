@@ -6,7 +6,6 @@ import android.app.NotificationManager
 import android.os.Build
 import androidx.core.app.NotificationManagerCompat
 import dev.rourunisen.tapauth.crypto.initLogging
-import dev.rourunisen.tapauth.service.AuthenticationService
 
 class TapAuthApplication : Application() {
 
@@ -133,21 +132,8 @@ class TapAuthApplication : Application() {
                 }
 
             if (hasNotificationPermission) {
-                AuthenticationService.start(this)
-
-                // Start BLE GATT service as a foreground service (service will
-                // call startForeground itself). Use startForegroundService on O+.
-                val bleIntent =
-                    android.content.Intent(
-                        this,
-                        dev.rourunisen.tapauth.ble.BleGattService::class.java,
-                    )
-                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
-                    startForegroundService(bleIntent)
-                } else {
-                    startService(bleIntent)
-                }
-                android.util.Log.i("TapAuthApplication", "Background services started")
+                dev.rourunisen.tapauth.service.BackgroundServices.sync(this)
+                android.util.Log.i("TapAuthApplication", "Background services synced")
             } else {
                 android.util.Log.w(
                     "TapAuthApplication",

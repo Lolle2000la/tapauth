@@ -640,7 +640,10 @@ class AuthenticationService : Service() {
         device: dev.rourunisen.tapauth.data.PairedDevice,
     ) {
         try {
-            Log.d(TAG, "Handling GrantConfirmation from device: ${device.displayName}")
+            Log.d(
+                TAG,
+                "Handling GrantConfirmation from device: ${scrubLogValue(device.displayName)}",
+            )
 
             // Rust verifies the WrapperMessage Ed25519 signature against the paired Client key
             // before it parses the inner message, and returns the acknowledged challenge. An
@@ -683,7 +686,7 @@ class AuthenticationService : Service() {
 
             Log.d(
                 TAG,
-                "Stopped retransmission and reset rate limiter for device: ${device.displayName}",
+                "Stopped retransmission and reset rate limiter for device: ${scrubLogValue(device.displayName)}",
             )
         } catch (e: Exception) {
             Log.e(TAG, "Failed to handle GrantConfirmation", e)
@@ -695,7 +698,10 @@ class AuthenticationService : Service() {
         device: dev.rourunisen.tapauth.data.PairedDevice,
     ) {
         try {
-            Log.d(TAG, "Handling AuthenticationCancel from device: ${device.displayName}")
+            Log.d(
+                TAG,
+                "Handling AuthenticationCancel from device: ${scrubLogValue(device.displayName)}",
+            )
 
             // Only a cancel whose WrapperMessage signature verifies against the paired Client key
             // may dismiss the prompt or cancel the pending grace window. Rust verifies the
@@ -758,7 +764,7 @@ class AuthenticationService : Service() {
 
             Log.d(
                 TAG,
-                "Stopped retransmission, dismissed notifications, and notified BLE for device: ${device.displayName}",
+                "Stopped retransmission, dismissed notifications, and notified BLE for device: ${scrubLogValue(device.displayName)}",
             )
         } catch (e: Exception) {
             Log.e(TAG, "Failed to handle AuthenticationCancel", e)
@@ -772,7 +778,10 @@ class AuthenticationService : Service() {
         senderPort: Int,
     ) {
         try {
-            Log.d(TAG, "Handling AuthenticationRequest from device: ${device.displayName}")
+            Log.d(
+                TAG,
+                "Handling AuthenticationRequest from device: ${scrubLogValue(device.displayName)}",
+            )
 
             // Post-authentication rate limiting. One limiter, one key material and one request
             // identifier for both transports: RequestRateLimiter.shouldAcceptAuthenticatedRequest
@@ -785,7 +794,10 @@ class AuthenticationService : Service() {
                     wrapperMessage,
                 )
             ) {
-                Log.w(TAG, "Rate limiting auth request from device: ${device.displayName}")
+                Log.w(
+                    TAG,
+                    "Rate limiting auth request from device: ${scrubLogValue(device.displayName)}",
+                )
                 return
             }
 
@@ -828,7 +840,7 @@ class AuthenticationService : Service() {
                     TAG,
                     "Pairing not authorized for user: ${scrubLogValue(authRequest.username)}",
                 )
-                Log.w(TAG, "  Device: ${device.displayName}")
+                Log.w(TAG, "  Device: ${scrubLogValue(device.displayName)}")
                 Log.w(
                     TAG,
                     "  Allowed users: ${scrubLogValue(device.allowedUsers.joinToString())}",
@@ -862,7 +874,10 @@ class AuthenticationService : Service() {
                 return
             }
 
-            Log.d(TAG, "Signature verified for device: ${device.displayName} (${device.deviceId})")
+            Log.d(
+                TAG,
+                "Signature verified for device: ${scrubLogValue(device.displayName)} (${device.deviceId})",
+            )
 
             // Step 5: Request biometric authentication via AuthRequestManager
             val authRequestManager = AuthRequestManager.getInstance()
