@@ -870,6 +870,19 @@ class BleGattService : Service() {
                         Log.w(TAG, "connectGatt watchdog expired for $address; closing handle")
                         connectingOrConnectedDevices.remove(address)
                         disconnectGatt(gatt)
+                        connectionDevices.remove(gatt)
+                        gattConnections.markTornDown(gatt).closed = true
+                        gattConnections.forget(gatt)
+                        if (hasBluetoothConnectPermission()) {
+                            try {
+                                gatt.close()
+                            } catch (e: SecurityException) {
+                                Log.w(
+                                    TAG,
+                                    "SecurityException closing timed-out GATT: ${e.message}",
+                                )
+                            }
+                        }
                     }
                 }
                 connectWatchdogs[address] = watchdog

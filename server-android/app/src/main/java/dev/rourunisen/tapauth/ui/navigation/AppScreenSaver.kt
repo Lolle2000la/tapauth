@@ -45,6 +45,7 @@ internal object AppScreenSaver :
                 AppScreen.DeviceList -> listOf(SAVED_DEVICE_LIST)
                 AppScreen.Settings -> listOf(SAVED_SETTINGS)
                 is AppScreen.Pairing -> {
+                    inMemoryPairingUrls.clear()
                     val token = UUID.randomUUID().toString()
                     inMemoryPairingUrls[token] = screen.url
                     listOf(SAVED_PAIRING, token)

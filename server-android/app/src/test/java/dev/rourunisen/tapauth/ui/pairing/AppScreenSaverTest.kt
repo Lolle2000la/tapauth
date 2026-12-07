@@ -97,4 +97,14 @@ class AppScreenSaverTest {
         assertEquals(AppScreen.Home, AppScreenSaver.restore(saved))
         assertEquals(AppScreen.Home, AppScreenSaver.restore(listOf("pairing")))
     }
+
+    @Test
+    fun savingNewPairingScreenEvictsPreviousToken() {
+        val firstSaved = save(AppScreen.Pairing(fullUrl))!!
+        val secondUrl = fullUrl.copy(sessionId = "ffeeddccbbaa99887766554433221100")
+        val secondSaved = save(AppScreen.Pairing(secondUrl))!!
+
+        assertEquals(AppScreen.Home, AppScreenSaver.restore(firstSaved))
+        assertEquals(AppScreen.Pairing(secondUrl), AppScreenSaver.restore(secondSaved))
+    }
 }
