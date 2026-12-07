@@ -199,6 +199,7 @@ async fn bootstrap(
         recent_requests: Arc::new(Mutex::new(HashMap::new())),
         pending_pairing: Arc::new(Mutex::new(None)),
         mutation_lock: Arc::new(Mutex::new(())),
+        active_uid_attempts: Arc::new(std::sync::Mutex::new(HashMap::new())),
     });
 
     Ok((listener, server_state, using_systemd_socket))

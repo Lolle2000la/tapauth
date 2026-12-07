@@ -32,6 +32,47 @@ pub(crate) struct RecentAuthRequest {
     timestamp: Instant,
 }
 
+const MAX_CONCURRENT_ATTEMPTS_PER_UID: usize = 4;
+
+struct UidAttemptGuard {
+    uid: u32,
+    active: Arc<std::sync::Mutex<HashMap<u32, usize>>>,
+}
+
+impl UidAttemptGuard {
+    fn try_acquire(
+        active: Arc<std::sync::Mutex<HashMap<u32, usize>>>,
+        uid: u32,
+        limit: usize,
+    ) -> Option<Self> {
+        let mut guard = active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let count = guard.entry(uid).or_insert(0);
+        if *count >= limit {
+            return None;
+        }
+        *count += 1;
+        drop(guard);
+        Some(Self { uid, active })
+    }
+}
+
+impl Drop for UidAttemptGuard {
+    fn drop(&mut self) {
+        let mut guard = self
+            .active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(count) = guard.get_mut(&self.uid) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                guard.remove(&self.uid);
+            }
+        }
+    }
+}
+
 /// Server shared state (daemon runtime + cancel registry + deduplication + pairing)
 pub(crate) struct ServerState {
     pub(crate) daemon: RwLock<Arc<DaemonState>>,
@@ -39,6 +80,7 @@ pub(crate) struct ServerState {
     pub(crate) recent_requests: Arc<Mutex<HashMap<String, RecentAuthRequest>>>,
     pub(crate) pending_pairing: Arc<Mutex<Option<PairingState>>>,
     pub(crate) mutation_lock: Arc<Mutex<()>>,
+    pub(crate) active_uid_attempts: Arc<std::sync::Mutex<HashMap<u32, usize>>>,
 }
 
 /// Accept IPC connections for the lifetime of the daemon.
@@ -114,8 +156,14 @@ async fn handle_conn(
     if let Ok(envelope) = ipc::IpcEnvelope::decode(req_bytes.as_slice()) {
         match envelope.msg {
             Some(ipc::ipc_envelope::Msg::PamAuthenticate(auth_req)) => {
-                let response =
-                    handle_pam_authenticate(auth_req, &daemon, &server_state, caller_pid).await;
+                let response = handle_pam_authenticate(
+                    auth_req,
+                    &daemon,
+                    &server_state,
+                    caller_pid,
+                    caller_uid,
+                )
+                .await;
                 return write_response(&mut stream, &envelope_pam_response(response), "PAM").await;
             }
             Some(ipc::ipc_envelope::Msg::PamCancel(cancel_req)) => {
@@ -160,6 +208,7 @@ async fn handle_pam_authenticate(
     daemon: &Arc<DaemonState>,
     server_state: &Arc<ServerState>,
     caller_pid: i32,
+    caller_uid: u32,
 ) -> ipc::PamAuthenticateResponse {
     const DEDUP_WINDOW: Duration = Duration::from_secs(1);
     let now = Instant::now();
@@ -191,6 +240,26 @@ async fn handle_pam_authenticate(
 
     recent_requests.insert(req.username.clone(), RecentAuthRequest { timestamp: now });
     drop(recent_requests);
+
+    let Some(_uid_guard) = UidAttemptGuard::try_acquire(
+        server_state.active_uid_attempts.clone(),
+        caller_uid,
+        MAX_CONCURRENT_ATTEMPTS_PER_UID,
+    ) else {
+        tracing::warn!(
+            "UID {} exceeded max concurrent authentication attempts ({})",
+            caller_uid,
+            MAX_CONCURRENT_ATTEMPTS_PER_UID
+        );
+        return ipc::PamAuthenticateResponse {
+            outcome: ipc::PamOutcome::Ignore as i32,
+            detail: format!(
+                "Too many concurrent authentication attempts (limit {})",
+                MAX_CONCURRENT_ATTEMPTS_PER_UID
+            ),
+            challenge: Vec::new(),
+        };
+    };
 
     // Resolve the display context from the kernel's view of the caller now: the
     // process may be gone by the time the Server answers. The self-reported
@@ -406,6 +475,7 @@ mod tests {
             recent_requests: Arc::new(Mutex::new(HashMap::new())),
             pending_pairing: Arc::new(Mutex::new(None)),
             mutation_lock: Arc::new(Mutex::new(())),
+            active_uid_attempts: Arc::new(std::sync::Mutex::new(HashMap::new())),
         });
         (state, daemon)
     }
@@ -443,7 +513,8 @@ mod tests {
             .insert("req-done".to_string(), tx);
         assert_eq!(registry_ids(&state).await, vec!["req-done".to_string()]);
 
-        let response = handle_pam_authenticate(pam_request("req-done"), &daemon, &state, 1).await;
+        let response =
+            handle_pam_authenticate(pam_request("req-done"), &daemon, &state, 1, 1000).await;
 
         assert_eq!(
             response.outcome,
@@ -481,7 +552,8 @@ mod tests {
             });
         }
 
-        let response = handle_pam_authenticate(pam_request("req-done"), &daemon, &state, 1).await;
+        let response =
+            handle_pam_authenticate(pam_request("req-done"), &daemon, &state, 1, 1000).await;
         assert_eq!(response.outcome, ipc::PamOutcome::Ignore as i32);
 
         assert_eq!(
@@ -573,5 +645,52 @@ mod tests {
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
             other => panic!("daemon emitted bytes for a refused frame: {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn per_uid_concurrent_attempt_cap_refuses_excess_and_releases_on_drop() {
+        let (state, daemon) = test_server_state().await;
+        let uid = 1000u32;
+
+        let mut held = Vec::new();
+        for _ in 0..MAX_CONCURRENT_ATTEMPTS_PER_UID {
+            held.push(
+                UidAttemptGuard::try_acquire(
+                    state.active_uid_attempts.clone(),
+                    uid,
+                    MAX_CONCURRENT_ATTEMPTS_PER_UID,
+                )
+                .expect("slots up to cap must succeed"),
+            );
+        }
+
+        let req = ipc::PamAuthenticateRequest {
+            username: "alice".to_string(),
+            pam_service: "sudo".to_string(),
+            timeout_seconds: 10,
+            request_id: "req-overflow".to_string(),
+            process_name: "sudo".to_string(),
+            tty_present: true,
+        };
+        let resp = handle_pam_authenticate(req, &daemon, &state, 0, uid).await;
+        assert_eq!(resp.outcome, ipc::PamOutcome::Ignore as i32);
+        assert!(
+            resp.detail
+                .contains("Too many concurrent authentication attempts"),
+            "unexpected detail: {:?}",
+            resp.detail
+        );
+
+        // Dropping one slot must allow the next acquisition immediately.
+        held.pop();
+        assert!(
+            UidAttemptGuard::try_acquire(
+                state.active_uid_attempts.clone(),
+                uid,
+                MAX_CONCURRENT_ATTEMPTS_PER_UID,
+            )
+            .is_some(),
+            "releasing a slot must permit a new attempt"
+        );
     }
 }

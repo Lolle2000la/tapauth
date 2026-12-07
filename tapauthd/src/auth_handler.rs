@@ -67,6 +67,15 @@ type TransportHandles = (
     tokio::task::JoinHandle<Result<(), AuthHandlerError>>,
 );
 
+pub(crate) fn clamp_pam_timeout(requested: Option<u32>, daemon_timeout_secs: u64) -> Duration {
+    let daemon_max = daemon_timeout_secs.clamp(1, shared::config::MAX_PAM_TIMEOUT_SECS);
+    let secs = match requested {
+        None | Some(0) => daemon_max,
+        Some(s) => u64::from(s).min(daemon_max),
+    };
+    Duration::from_secs(secs)
+}
+
 /// Parameters for awaiting authentication result
 #[cfg(feature = "ble")]
 struct AwaitAuthParams<'a, B: Transport, U: Transport> {
@@ -644,8 +653,9 @@ impl AuthSession {
             &wrapper,
         )?;
 
-        // Run authentication with bounded deadline
-        let timeout_duration = Duration::from_secs(timeout_seconds.unwrap_or(30) as u64);
+        // Run authentication with bounded deadline (clamped to daemon configuration)
+        let daemon_timeout = shared::config::TapAuthConfig::load().pam_operation_timeout_secs;
+        let timeout_duration = clamp_pam_timeout(timeout_seconds, daemon_timeout);
 
         let auth_result = self
             .try_parallel_authentication(&packet, timeout_duration)
@@ -2909,5 +2919,20 @@ pub(crate) mod tests {
         let state = state_res.expect("corrupt/0644 state files must degrade startup, not exit");
         assert!(state.paired_servers.is_empty());
         assert!(state.get_init_error().is_some());
+    }
+
+    #[test]
+    fn pam_timeout_is_clamped_to_daemon_max_and_zero_uses_daemon_default() {
+        assert_eq!(clamp_pam_timeout(Some(0), 45), Duration::from_secs(45));
+        assert_eq!(clamp_pam_timeout(None, 45), Duration::from_secs(45));
+        assert_eq!(clamp_pam_timeout(Some(15), 45), Duration::from_secs(15));
+        assert_eq!(
+            clamp_pam_timeout(Some(4_000_000_000), 45),
+            Duration::from_secs(45)
+        );
+        assert_eq!(
+            clamp_pam_timeout(Some(u32::MAX), 9_999),
+            Duration::from_secs(shared::config::MAX_PAM_TIMEOUT_SECS)
+        );
     }
 }
