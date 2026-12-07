@@ -290,9 +290,37 @@ impl DaemonState {
             }
         };
 
-        let paired_servers = Arc::new(config_manager.load_paired_servers()?);
+        let (paired_servers, init_error) = match config_manager.load_paired_servers() {
+            Ok(servers) => (Arc::new(servers), init_error),
+            Err(e) => {
+                let error_msg = format!(
+                    "Failed to load paired servers: {}. Running in degraded mode without paired devices.",
+                    e
+                );
+                tracing::error!("{}", error_msg);
+                let combined = match init_error {
+                    Some(prev) => Some(format!("{}; {}", prev, error_msg)),
+                    None => Some(error_msg),
+                };
+                (Arc::new(HashMap::new()), combined)
+            }
+        };
 
-        let config = config_manager.load_config()?;
+        let (config, init_error) = match config_manager.load_config() {
+            Ok(cfg) => (cfg, init_error),
+            Err(e) => {
+                let error_msg = format!(
+                    "Failed to load client config: {}. Using default hostname.",
+                    e
+                );
+                tracing::error!("{}", error_msg);
+                let combined = match init_error {
+                    Some(prev) => Some(format!("{}; {}", prev, error_msg)),
+                    None => Some(error_msg),
+                };
+                (shared::config::ClientConfig::default(), combined)
+            }
+        };
         let hostname = config.hostname;
 
         let udp_socket = Arc::new(udp_socket);
@@ -322,10 +350,13 @@ impl DaemonState {
     /// Reload in-memory state from disk after admin configuration changes.
     /// Reuses the existing UDP socket (port changes require daemon restart).
     pub fn reload(&self) -> Arc<DaemonState> {
+        let mut reload_errors = Vec::new();
+
         let keypair = match self.config_manager.load_keypair() {
             Ok(kp) => Some(kp),
             Err(e) => {
                 tracing::error!("Failed to reload keypair: {}", e);
+                reload_errors.push(format!("keypair: {e}"));
                 self.keypair.clone()
             }
         };
@@ -336,6 +367,7 @@ impl DaemonState {
             .map(Some)
             .unwrap_or_else(|e| {
                 tracing::error!("Failed to reload CSK: {}, keeping existing value", e);
+                reload_errors.push(format!("CSK: {e}"));
                 self.csk.clone()
             });
 
@@ -345,29 +377,34 @@ impl DaemonState {
             .map(Arc::new)
             .unwrap_or_else(|e| {
                 tracing::error!("Failed to reload paired servers: {}", e);
+                reload_errors.push(format!("paired servers: {e}"));
                 self.paired_servers.clone()
             });
 
         let config = self.config_manager.load_config().unwrap_or_else(|e| {
             tracing::error!("Failed to reload config: {}", e);
+            reload_errors.push(format!("config: {e}"));
             shared::config::ClientConfig {
                 hostname: self.hostname.clone(),
             }
         });
 
-        let init_error = if keypair.is_some() && csk.is_some() {
+        let init_error = if keypair.is_some() && csk.is_some() && reload_errors.is_empty() {
             None
         } else {
-            let mut missing = Vec::new();
+            let mut parts = Vec::new();
             if keypair.is_none() {
-                missing.push("Keypair");
+                parts.push("Keypair unavailable".to_string());
             }
             if csk.is_none() {
-                missing.push("CSK");
+                parts.push("CSK unavailable".to_string());
+            }
+            if !reload_errors.is_empty() {
+                parts.push(format!("reload errors ({})", reload_errors.join("; ")));
             }
             Some(format!(
-                "{} unavailable after reload. Use tapauth-config to regenerate keys.",
-                missing.join(" and ")
+                "{}. Use tapauth-config to inspect or regenerate keys.",
+                parts.join("; ")
             ))
         };
 
@@ -2833,5 +2870,44 @@ mod tests {
             res2.is_ok(),
             "attempt 2 must succeed after attempt 1 timed out"
         );
+    }
+
+    #[tokio::test]
+    async fn daemon_starts_degraded_instead_of_exiting_on_corrupt_or_world_readable_state_files() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "tapauth-degraded-startup-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let servers_path = dir.join("paired_servers.json");
+        std::fs::write(&servers_path, b"[]").unwrap();
+        std::fs::set_permissions(&servers_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let cfg_path = dir.join("client_config.json");
+        std::fs::write(&cfg_path, b"{truncated").unwrap();
+        std::fs::set_permissions(&cfg_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+        // Serialize TAPAUTH_STATE_DIR mutation in this test process.
+        static STATE_DIR_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = STATE_DIR_LOCK.lock().unwrap();
+        let prev = std::env::var_os("TAPAUTH_STATE_DIR");
+        std::env::set_var("TAPAUTH_STATE_DIR", &dir);
+
+        let state_res = DaemonState::new(sock);
+
+        match prev {
+            Some(v) => std::env::set_var("TAPAUTH_STATE_DIR", v),
+            None => std::env::remove_var("TAPAUTH_STATE_DIR"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let state = state_res.expect("corrupt/0644 state files must degrade startup, not exit");
+        assert!(state.paired_servers.is_empty());
+        assert!(state.get_init_error().is_some());
     }
 }

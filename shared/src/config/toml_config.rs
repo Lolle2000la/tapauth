@@ -9,9 +9,6 @@ use std::fs;
 use std::path::Path;
 use std::time::Duration;
 
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
-
 /// Default configuration path
 pub const DEFAULT_CONFIG_PATH: &str = "/etc/tapauth/config.toml";
 
@@ -332,15 +329,12 @@ impl TapAuthConfig {
         let contents = toml::to_string_pretty(self)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
 
-        fs::write(path, contents)?;
-
-        // Set restrictive permissions (readable by all, writable by root)
-        #[cfg(unix)]
-        {
-            let mut perms = fs::metadata(path)?.permissions();
-            perms.set_mode(0o644);
-            fs::set_permissions(path, perms)?;
-        }
+        crate::config::storage::write_atomic(path, contents.as_bytes(), 0o644, false).map_err(
+            |e| match e {
+                crate::config::ConfigError::Io(io_err) => io_err,
+                other => std::io::Error::new(std::io::ErrorKind::PermissionDenied, other),
+            },
+        )?;
 
         Ok(())
     }

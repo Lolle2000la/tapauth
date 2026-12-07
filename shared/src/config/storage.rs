@@ -11,9 +11,13 @@ use super::{ConfigError, CONFIG_DIR};
 use nix::unistd::{geteuid, User};
 use std::ffi::CString;
 use std::fs;
+use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static ATOMIC_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Get active state/config directory (allows override via TAPAUTH_STATE_DIR in development/testing)
 pub fn get_config_dir() -> PathBuf {
@@ -107,7 +111,52 @@ pub fn ensure_secure_directory(path: &Path) -> Result<(), ConfigError> {
     Ok(())
 }
 
-/// Write data to a file with strict owner-only permissions (600)
+/// Atomically write `data` to `path` with `mode` set at file creation time,
+/// optional `tapauthd:tapauthd` ownership before rename, `fsync` of the temp
+/// file, atomic `rename`, and best-effort parent directory `fsync`.
+pub fn write_atomic(
+    path: &Path,
+    data: &[u8],
+    mode: u32,
+    chown_tapauthd: bool,
+) -> Result<(), ConfigError> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("state");
+    let seq = ATOMIC_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+
+    let write_res = (|| -> Result<(), ConfigError> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(mode)
+            .open(&tmp_path)?;
+        file.write_all(data)?;
+        file.sync_all()?;
+        drop(file);
+
+        // Explicitly apply mode in case process umask masked bits on creation.
+        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(mode))?;
+
+        if chown_tapauthd && !is_euid_tapauthd() {
+            chown_to_tapauthd(&tmp_path)?;
+        }
+
+        fs::rename(&tmp_path, path)?;
+
+        if let Ok(dir) = fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+        Ok(())
+    })();
+
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    write_res
+}
+
+/// Write data to a file with strict owner-only permissions (600) atomically.
 pub fn write_secure_file(path: &Path, data: &[u8]) -> Result<(), ConfigError> {
     // Only tapauthd or root may write; if root, we will chown to tapauthd
     if !is_euid_privileged_for_writes() {
@@ -116,26 +165,12 @@ pub fn write_secure_file(path: &Path, data: &[u8]) -> Result<(), ConfigError> {
     }
 
     tracing::debug!(
-        "write_secure_file: writing {} bytes to {:?}",
+        "write_secure_file: writing {} bytes atomically to {:?}",
         data.len(),
         path
     );
-    fs::write(path, data)?;
-    tracing::debug!("write_secure_file: write complete");
-
-    // Set permissions to 600 (rw for owner only)
-    let metadata = fs::metadata(path)?;
-    let mut permissions = metadata.permissions();
-    permissions.set_mode(0o600);
-    fs::set_permissions(path, permissions)?;
-    tracing::debug!("write_secure_file: permissions set to 0600");
-
-    // Ensure ownership is tapauthd:tapauthd when invoked as root
-    if !is_euid_tapauthd() {
-        tracing::debug!("write_secure_file: attempting chown to tapauthd");
-        chown_to_tapauthd(path)?;
-        tracing::debug!("write_secure_file: chown complete");
-    }
+    write_atomic(path, data, 0o600, true)?;
+    tracing::debug!("write_secure_file: atomic write complete");
 
     Ok(())
 }
@@ -171,4 +206,39 @@ pub fn read_secure_file(path: &Path) -> Result<Vec<u8>, ConfigError> {
     }
 
     Ok(fs::read(path)?)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interrupted_atomic_write_preserves_prior_file_and_final_permissions() {
+        let dir = std::env::temp_dir().join(format!(
+            "tapauth-storage-atomic-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("csk.key");
+
+        write_atomic(&target, b"initial-secret", 0o600, false).unwrap();
+        let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        // Simulate a crash before rename: an incomplete temp file alongside the live path.
+        let orphan_tmp = dir.join(".csk.key.tmp.99999.0");
+        fs::write(&orphan_tmp, b"partial").unwrap();
+
+        assert_eq!(fs::read(&target).unwrap(), b"initial-secret");
+
+        write_atomic(&target, b"rotated-secret", 0o600, false).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"rotated-secret");
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
