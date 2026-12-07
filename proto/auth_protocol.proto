@@ -217,7 +217,8 @@ message PairingConfirmServer {
 enum PairingAbortReason {
   PAIRING_ABORT_REASON_UNSPECIFIED = 0;
   USER_REJECTED_SAS = 1;
-  KEY_MISMATCH = 2;
+  reserved 2;
+  reserved "KEY_MISMATCH";
   UNSUPPORTED_ALGORITHM = 3;
   PROTOCOL_ERROR = 4;
   SESSION_EXPIRED = 5;

@@ -225,7 +225,7 @@ impl ServerPairingSession {
     ///
     /// A `client_x25519_public_key` that is not 32 bytes is reported as
     /// [`ProtocolError::ChallengeMismatch`] too — it can never equal the QR key,
-    /// and the caller's remedy (abort with `KEY_MISMATCH`) is the same.
+    /// so the caller silently drops the unverifiable response.
     ///
     /// A `client_device_name` over [`PAIRING_DEVICE_NAME_MAX_BYTES`] is refused with
     /// [`ProtocolError::InvalidMessageFormat`]: like the desktop's `handle_init`, this

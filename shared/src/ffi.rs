@@ -845,8 +845,8 @@ impl PairingSession {
     ///
     /// ## Arguments
     ///
-    /// * `reason` - `PairingAbortReason` id (1 = USER_REJECTED_SAS, 2 = KEY_MISMATCH,
-    ///   3 = UNSUPPORTED_ALGORITHM, 4 = PROTOCOL_ERROR, 5 = SESSION_EXPIRED)
+    /// * `reason` - `PairingAbortReason` id (1 = USER_REJECTED_SAS,
+    ///   3 = UNSUPPORTED_ALGORITHM, 4 = PROTOCOL_ERROR, 5 = SESSION_EXPIRED; tag 2 reserved)
     ///
     /// ## Errors
     ///
@@ -2053,7 +2053,7 @@ mod tests {
         let mut tampered_abort = decode_pairing_packet(&abort_bytes).unwrap();
         match tampered_abort.msg.as_mut() {
             Some(pairing_packet::Msg::Abort(abort)) => {
-                abort.reason = PairingAbortReason::KeyMismatch as i32
+                abort.reason = PairingAbortReason::ProtocolError as i32
             }
             other => panic!("expected PairingAbort, got {other:?}"),
         }
@@ -2099,7 +2099,7 @@ mod tests {
 
         // An abort is what ends the session, and it is still available until then.
         assert!(session
-            .create_abort(PairingAbortReason::KeyMismatch as i32)
+            .create_abort(PairingAbortReason::UserRejectedSas as i32)
             .is_ok());
         assert!(matches!(
             session.create_init(),
@@ -2456,7 +2456,7 @@ mod tests {
         // Desktop → phone: verified here, with the `K_c2s` direction the desktop does
         // not use, so the desktop itself must reject its own frame.
         let desktop_abort = desktop
-            .create_abort(PairingAbortReason::KeyMismatch)
+            .create_abort(PairingAbortReason::ProtocolError)
             .unwrap();
         let desktop_abort_bytes = session_packet(
             &session_id,
@@ -2536,7 +2536,7 @@ mod tests {
         // The abort concluded the session: a second one, or any other protocol
         // operation, reports the terminal state instead of running on.
         assert!(matches!(
-            session.create_abort(PairingAbortReason::KeyMismatch as i32),
+            session.create_abort(PairingAbortReason::UserRejectedSas as i32),
             Err(TapauthError::State { detail }) if detail.contains("concluded")
         ));
         assert!(matches!(

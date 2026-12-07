@@ -2065,13 +2065,13 @@ echo "✅ Phase 1a-i PASSED: both sides derived SAS $NEG_SAS, the phone rejected
 
 # ── 1a-ii: the phone pins the QR `pk` ────────────────────────────────────────
 #
-# The protocol declares `PairingAbortReason::KEY_MISMATCH`, but NO implementation
-# emits it. On a mismatched `pk` the phone's Rust pin check simply rejects the
-# packet (constant-time comparison via shared/src/ffi/ops.rs), logs
+# Tag 2 (`KEY_MISMATCH`) is reserved in `PairingAbortReason` and never emitted. On
+# a mismatched `pk` the phone's Rust pin check simply rejects the packet
+# (constant-time comparison via shared/src/ffi/ops.rs), logs
 # "PairingResponse rejected: challenge does not match the session" and waits out
 # its own response deadline without sending any abort — so the daemon cannot
-# observe that reason and this phase cannot assert it. What is assertable is the
-# phone-side pin rejection, the phone's resulting failure, and a session that
+# observe an abort reason and this phase cannot assert one. What is assertable is
+# the phone-side pin rejection, the phone's resulting failure, and a session that
 # this harness then tears down from the desktop with `cancel-pairing`.
 echo "==> Step 1a-ii: the phone rejects a PairingResponse that does not match the QR pk..."
 clear_logcat "Phase 1a-ii"
