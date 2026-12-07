@@ -1,20 +1,13 @@
 //! Unified error types for TapAuth shared library.
 //!
 //! Provides conversion from internal errors (crypto, I/O, protobuf) to
-//! typed errors that can be mapped to JNI exceptions or other FFI boundaries.
+//! typed errors consumed by the daemon and the UniFFI boundary (`shared/src/ffi.rs`).
 
 use thiserror::Error;
 
 use crate::crypto::CryptoError;
 
 /// Central error type for TapAuth operations.
-///
-/// Maps to JNI exceptions:
-/// - `InvalidInput` → `IllegalArgumentException`
-/// - `Io`, `ProtoDecode` → `java.io.IOException`
-/// - `AeadBadTag` → `javax.crypto.AEADBadTagException`
-/// - `Crypto` → `java.security.GeneralSecurityException`
-/// - `State` → `IllegalStateException`
 #[derive(Error, Debug)]
 pub enum TapAuthError {
     /// Invalid input parameters (length, range, type mismatch)
@@ -48,8 +41,8 @@ impl From<crate::crypto::CryptoError> for TapAuthError {
             CryptoError::InvalidKeyLength => TapAuthError::InvalidInput(format!("crypto: {}", err)),
             CryptoError::DecryptionFailed => TapAuthError::AeadBadTag,
             CryptoError::InvalidSignature => {
-                // Signature verification failure is not an exception in JNI;
-                // callers should return false. This variant is for internal errors only.
+                // Signature verification failures return `false` / `ProtocolError`; this
+                // variant covers internal signing/verification errors.
                 TapAuthError::Crypto("signature verification internal error".to_string())
             }
             CryptoError::KeyDerivationFailed => TapAuthError::Crypto("KDF failed".to_string()),

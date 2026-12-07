@@ -1263,15 +1263,18 @@ impl Session {
         match frame {
             Some(frame) => self.on_frame(frame, Peer::Ble).await,
             None => {
-                // Defensive path: in a live session the sender is owned by the
-                // registered GATT application and only dropped by `stop()`, so
-                // this is reached only if the app is unregistered behind us.
-                tracing::warn!("BLE pairing link closed by the phone");
+                // The channel only closes when the GATT registration drops its sender
+                // (teardown or an unregistered GATT application).
+                tracing::warn!(
+                    "BLE pairing link closed (GATT application unregistered or stopped)"
+                );
                 if self.peer().map(Peer::kind) == Some(TransportKind::Ble) {
                     // The locked transport is gone: nothing can carry the rest of
                     // the handshake. Over UDP pairing simply continues.
                     return self.end(
-                        SessionPhase::Failed("the BLE pairing link closed".to_string()),
+                        SessionPhase::Failed(
+                            "the BLE pairing link closed (GATT registration dropped)".to_string(),
+                        ),
                         None,
                     );
                 }

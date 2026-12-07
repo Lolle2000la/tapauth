@@ -208,7 +208,7 @@ Once persisting has begun, `PairingCommitLatch` makes the commit and a release m
 - **CSK** (Client Symmetric Key): one per Client, shared with all paired Servers. Stored long-term.
 
 ### Key Storage
-- **Android**: Android Keystore System (hardware-backed where available).
+- **Android**: Ed25519 keypair seed is wrapped by the Android Keystore System (hardware-backed where available, `KeypairRepository.kt`); paired-device records (including the Base64-encoded CSK) are stored in private `SharedPreferences` (`DeviceRepository.kt`).
 - **Linux**: TPM 2.0 preferred (`tpm` feature). Fallback: `/var/lib/tapauth/` owned `tapauthd:tapauthd`, mode 700 for the directory and 0600 for the files.
 
 ### Replay & DoS Protections

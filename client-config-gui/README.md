@@ -30,41 +30,25 @@ The install script will:
 
 ### Running
 
-The application can be launched in several ways:
+The application runs as your normal unprivileged user:
 
 ```bash
-# From terminal (will auto-elevate with pkexec/sudo)
+# From terminal
 tapauth-config
 
-# Via application menu
+# Or via application menu:
 # Search for "TapAuth Configuration" in your application launcher
-
-# Manually with pkexec
-pkexec tapauth-config
-
-# Manually with sudo
-sudo tapauth-config
 ```
 
-## Privilege Escalation
+## Authorization Model
 
-TapAuth Configuration GUI requires root privileges to manage system-wide authentication pairings in `/etc/tapauth/`.
+`tapauth-config` runs **unprivileged** and never requires `sudo` or `pkexec`. All privileged operations (pairing, device removal, CSK rotation, config saves) are delegated to `tapauthd` over its Unix-domain admin socket.
 
 **How it works:**
 
-1. When you run `tapauth-config`, it detects if it's running as root
-2. If not running as root, it automatically attempts privilege escalation:
-   - First tries `pkexec` (recommended - shows graphical authentication dialog)
-   - Falls back to `sudo` (terminal-based authentication)
-3. **Your original username is preserved** for pairing management
-4. All pairings are associated with the user who initiated the configuration
-
-**Security Model:**
-
-- The polkit policy requires administrator authentication
-- Even when running as root, pairings are tied to specific usernames
-- Alice's pairings can only authenticate Alice, not other users
-- Prevents privilege escalation attacks
+1. `tapauthd` identifies the calling user via `SO_PEERCRED` on the Unix socket.
+2. Mutating admin operations are authorized daemon-side via PolKit (`dev.rourunisen.tapauth.config.admin`), prompting your desktop PolKit agent when needed.
+3. **Your username is preserved** for pairing management, and all pairings are scoped to the authorized user(s) listed on the device.
 
 ## User-Specific Pairing
 

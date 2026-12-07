@@ -16,10 +16,10 @@ pub struct PamConfig {
     /// How long the module waits for the daemon to conclude an attempt
     /// (discovery, exchange and the phone tap included), default 120 s. Past
     /// the deadline it falls through to the next stack entry, typically the
-    /// password. Must be at least the transport timeout, or the daemon can
-    /// never finish in time, and at most `shared::config::MAX_PAM_TIMEOUT_SECS`,
-    /// which is the age at which the phone prunes the challenge this attempt is
-    /// retransmitting.
+    /// password. Should be at least the transport timeout in practice so the daemon
+    /// can finish in time (no lower bound is enforced at parse time), and is clamped at
+    /// parse time to at most `shared::config::MAX_PAM_TIMEOUT_SECS`, which is the age
+    /// at which the phone prunes the challenge this attempt is retransmitting.
     #[serde(deserialize_with = "shared::config::bounded_pam_timeout")]
     pub pam_operation_timeout_secs: u64,
     /// The wait cap for a sequential GUI host — one the rule table
@@ -281,7 +281,7 @@ mod tests {
         assert_eq!(config.pam_operation_timeout_secs, 120);
     }
 
-    /// The module's own parser must refuse the same deadlines the daemon's does.
+    /// The module's own parser must clamp the same deadlines the daemon's does.
     ///
     /// The defect this catches: the ceiling applied only in `shared`'s
     /// `TapAuthConfig`. The module reads the file with its own struct, so the

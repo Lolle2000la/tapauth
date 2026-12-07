@@ -35,9 +35,9 @@ pub const MAX_PAM_TIMEOUT_SECS: u64 = 600;
 /// `Deserialize`, so the daemon's [`TapAuthConfig`] and the PAM module's `PamConfig`
 /// cannot disagree about the ceiling.
 ///
-/// The value is refused with a warning rather than rejected: a TOML error sends the
-/// whole file back to its defaults ([`TapAuthConfig::load_from_path`]), so rejecting
-/// it would also silently reset `udp_port`, the transport toggles and the TPM
+/// The value is clamped to [`MAX_PAM_TIMEOUT_SECS`] with a warning rather than rejected:
+/// a TOML error sends the whole file back to its defaults ([`TapAuthConfig::load_from_path`]),
+/// so rejecting it would also silently reset `udp_port`, the transport toggles and the TPM
 /// settings over a timeout an operator can simply lower.
 pub fn bounded_pam_timeout<'de, D>(deserializer: D) -> Result<u64, D::Error>
 where
@@ -151,7 +151,7 @@ pub struct TapAuthConfig {
     ///
     /// Must be at least as long as the transport-level timeout so the daemon has
     /// time to complete BLE/UDP discovery and receive the phone's response.
-    /// At most [`MAX_PAM_TIMEOUT_SECS`]; a longer value is refused at parse time.
+    /// At most [`MAX_PAM_TIMEOUT_SECS`]; a longer value is clamped with a warning at parse time.
     #[serde(deserialize_with = "bounded_pam_timeout")]
     pub pam_operation_timeout_secs: u64,
 
