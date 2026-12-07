@@ -203,6 +203,9 @@ jobs:
       - name: "Run tapauthd tests (UDP loopback: a spoofed on-wire source is not recorded)"
         run: cargo test -p tapauthd --no-default-features --features dev-udp-loopback --verbose
 
+      - name: "Run tapauthd tests (dev-state-override: degraded startup on corrupt/0644 state)"
+        run: cargo test -p tapauthd --features dev-state-override --verbose
+
       - name: Run tests for client PAM module
         run: cargo test --manifest-path client-pam/Cargo.toml --verbose
 

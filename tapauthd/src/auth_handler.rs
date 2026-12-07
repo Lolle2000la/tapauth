@@ -2971,9 +2971,11 @@ pub(crate) mod tests {
         );
     }
 
+    #[cfg(feature = "dev-state-override")]
     pub(crate) static TEST_STATE_DIR_LOCK: tokio::sync::Mutex<()> =
         tokio::sync::Mutex::const_new(());
 
+    #[cfg(feature = "dev-state-override")]
     #[tokio::test]
     async fn daemon_starts_degraded_instead_of_exiting_on_corrupt_or_world_readable_state_files() {
         use std::os::unix::fs::PermissionsExt;

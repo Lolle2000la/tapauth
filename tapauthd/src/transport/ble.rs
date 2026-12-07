@@ -324,6 +324,9 @@ pub struct BleTransport {
     connected_devices: Arc<tokio::sync::Mutex<HashMap<bluer::Address, bluer::Device>>>,
     // Idempotent shutdown flag
     shutdown_started: AtomicBool,
+    // Serializes send_cancel's delayed cleanup and finalize() so finalize() always
+    // waits for or performs do_shutdown before returning.
+    shutdown_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// Parse one of the fixed GATT UUIDs into the type BlueZ expects.
@@ -492,6 +495,7 @@ impl BleTransport {
             pairing_rx: tokio::sync::Mutex::new(None),
             connected_devices: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             shutdown_started: AtomicBool::new(false),
+            shutdown_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
@@ -1149,12 +1153,14 @@ impl Transport for BleTransport {
             let adv_handle = self.adv_handle.clone();
             let gatt_handle = self.gatt_handle.clone();
             let connected_devices = self.connected_devices.clone();
+            let shutdown_lock = self.shutdown_lock.clone();
 
             tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_millis(grace_ms)).await;
-                if let Err(e) =
+                if let Err(e) = run_serialized_shutdown(&shutdown_lock, || {
                     BleTransport::do_shutdown(adapter, adv_handle, gatt_handle, connected_devices)
-                        .await
+                })
+                .await
                 {
                     tracing::warn!("BLE delayed shutdown failed: {}", e);
                 } else {
@@ -1169,30 +1175,41 @@ impl Transport for BleTransport {
     }
 
     async fn finalize(&self) -> Result<(), AuthError> {
-        // Run cleanup inline (with a bounded timeout) so the GATT registration
-        // and its process-wide owner permit are released before finalize()
-        // returns to the caller.
-        if !self.shutdown_started.swap(true, Ordering::SeqCst) {
-            tracing::debug!("BLE transport: finalize called, shutting down");
-            let adapter = self.adapter.clone();
-            let adv_handle = self.adv_handle.clone();
-            let gatt_handle = self.gatt_handle.clone();
-            let connected_devices = self.connected_devices.clone();
-            match tokio::time::timeout(
-                Duration::from_secs(2),
-                BleTransport::do_shutdown(adapter, adv_handle, gatt_handle, connected_devices),
-            )
-            .await
-            {
-                Ok(Err(e)) => tracing::warn!("BLE finalize shutdown failed: {}", e),
-                Ok(Ok(())) => tracing::trace!("BLE finalize shutdown completed"),
-                Err(_) => tracing::warn!("BLE finalize shutdown timed out after 2s"),
-            }
-        } else {
-            tracing::trace!("BLE transport: finalize called, but shutdown already scheduled");
+        // Run or await idempotent cleanup inline (with a bounded timeout) so the
+        // GATT registration and its process-wide owner permit are released before
+        // finalize() returns — even if send_cancel already scheduled delayed cleanup.
+        tracing::debug!("BLE transport: finalize called, shutting down");
+        let adapter = self.adapter.clone();
+        let adv_handle = self.adv_handle.clone();
+        let gatt_handle = self.gatt_handle.clone();
+        let connected_devices = self.connected_devices.clone();
+        let shutdown_lock = self.shutdown_lock.clone();
+        match tokio::time::timeout(
+            Duration::from_secs(2),
+            run_serialized_shutdown(&shutdown_lock, || {
+                BleTransport::do_shutdown(adapter, adv_handle, gatt_handle, connected_devices)
+            }),
+        )
+        .await
+        {
+            Ok(Err(e)) => tracing::warn!("BLE finalize shutdown failed: {}", e),
+            Ok(Ok(())) => tracing::trace!("BLE finalize shutdown completed"),
+            Err(_) => tracing::warn!("BLE finalize shutdown timed out after 2s"),
         }
         Ok(())
     }
+}
+
+async fn run_serialized_shutdown<F, Fut>(
+    shutdown_lock: &Arc<tokio::sync::Mutex<()>>,
+    shutdown_fn: F,
+) -> Result<(), AuthError>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<(), AuthError>>,
+{
+    let _guard = shutdown_lock.lock().await;
+    shutdown_fn().await
 }
 
 /// A BLE pairing session: advertises the 10-byte `pairing_adv_id` as service data
@@ -1423,5 +1440,54 @@ mod tests {
             );
         }
         assert_eq!(gate.record_drop(t0 + BLE_DROP_LOG_WINDOW), Some(59));
+    }
+
+    #[test]
+    fn finalize_releases_gatt_permit_even_after_send_cancel() {
+        let _serial = serialised();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let permit = try_acquire_gatt_owner(GattMode::Authentication).expect("slot free");
+            let held_permit = Arc::new(tokio::sync::Mutex::new(Some(permit)));
+            let shutdown_lock = Arc::new(tokio::sync::Mutex::new(()));
+
+            // Simulate send_cancel having scheduled delayed cleanup.
+            let delayed_permit = held_permit.clone();
+            let delayed_lock = shutdown_lock.clone();
+            let delayed_task = tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                let _ = run_serialized_shutdown(&delayed_lock, || async {
+                    let _ = delayed_permit.lock().await.take();
+                    Ok(())
+                })
+                .await;
+            });
+
+            // finalize() runs before the delayed task wakes up and must still release
+            // the permit inline via run_serialized_shutdown.
+            let finalize_permit = held_permit.clone();
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                run_serialized_shutdown(&shutdown_lock, || async {
+                    let _ = finalize_permit.lock().await.take();
+                    Ok(())
+                }),
+            )
+            .await
+            .expect("finalize must not time out")
+            .expect("finalize shutdown must succeed");
+
+            // The next auth attempt can acquire the GATT permit immediately.
+            let next_permit = try_acquire_gatt_owner(GattMode::Authentication)
+                .expect("GATT permit must be released before finalize returns");
+            // Wait for the delayed task to finish idempotently and confirm it does not
+            // disturb the newly acquired permit.
+            delayed_task.await.unwrap();
+            assert!(try_acquire_gatt_owner(GattMode::Authentication).is_err());
+            drop(next_permit);
+        });
     }
 }
