@@ -22,47 +22,64 @@ use response::err_resp;
 
 pub use crate::pairing::PairingState;
 
-/// What one admin arm decided: the reply, and whether it changed daemon state.
+/// Exhaustive operation class for an admin request.
 ///
-/// The fact is carried by the type rather than by a boolean beside the reply, so "this request
-/// mutates state" is a property of the arm that answers it. A new mutating request has to say
-/// [`Handled::Mutated`]; writing [`Handled::Read`] instead is a visible classification error
-/// instead of a tuple slot nobody remembered, and the reload itself lives in exactly one `match`
-/// ([`settle`]) instead of one boolean per row.
-enum Handled {
-    /// The request only read state: the in-memory snapshot is still current.
-    Read(ipc::AdminResponse),
-    /// The request changed on-disk state, so the daemon must reload before the next reader.
-    Mutated(ipc::AdminResponse),
+/// One `match` ([`classify_admin_request`], with no catch-all over `Payload`) drives both
+/// `mutation_lock` acquisition and [`settle`]'s daemon reload, so locking and reloading cannot drift.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AdminOpClass {
+    /// The request only reads state: no mutation lock and no daemon reload.
+    Read,
+    /// The request may mutate on-disk state: serialized under `mutation_lock` and reloads state.
+    Mutating,
 }
 
-/// Turn a dispatched request into its reply: reload the daemon exactly once when the arm that
-/// answered changed state, and never otherwise.
-///
-/// This is the single site where the two classes differ, and the `match` is exhaustive, so a third
-/// class cannot be added without deciding here what it does to the daemon. `reload` is a parameter
-/// rather than a direct call so a unit test can count it.
-async fn settle(handled: Handled, reload: impl Future<Output = ()>) -> ipc::AdminResponse {
-    match handled {
-        Handled::Read(response) => response,
-        Handled::Mutated(response) => {
-            reload.await;
-            response
-        }
+fn classify_admin_request(payload: Option<&ipc::admin_request::Payload>) -> AdminOpClass {
+    match payload {
+        Some(
+            ipc::admin_request::Payload::StartPairing(_)
+            | ipc::admin_request::Payload::CompletePairing(_)
+            | ipc::admin_request::Payload::RemoveDevice(_)
+            | ipc::admin_request::Payload::RotateCsk(_)
+            | ipc::admin_request::Payload::SaveConfig(_)
+            | ipc::admin_request::Payload::RecoverTpm(_),
+        ) => AdminOpClass::Mutating,
+        Some(
+            ipc::admin_request::Payload::GetServers(_)
+            | ipc::admin_request::Payload::WaitForPairing(_)
+            | ipc::admin_request::Payload::CancelPairing(_)
+            | ipc::admin_request::Payload::GetConfig(_)
+            | ipc::admin_request::Payload::GetDaemonStatus(_),
+        )
+        | None => AdminOpClass::Read,
     }
 }
 
-fn is_mutating_admin_request(request: &ipc::AdminRequest) -> bool {
-    matches!(
-        request.payload,
-        Some(
-            ipc::admin_request::Payload::CompletePairing(_)
-                | ipc::admin_request::Payload::RemoveDevice(_)
-                | ipc::admin_request::Payload::RotateCsk(_)
-                | ipc::admin_request::Payload::SaveConfig(_)
-                | ipc::admin_request::Payload::RecoverTpm(_)
-        )
-    )
+/// Turn a dispatched request into its reply: reload the daemon when `class` is [`AdminOpClass::Mutating`],
+/// and surface any reload failure instead of silently reporting `AdminSuccess`.
+async fn settle<F, Fut>(
+    class: AdminOpClass,
+    response: ipc::AdminResponse,
+    reload: F,
+) -> ipc::AdminResponse
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Vec<String>>,
+{
+    match class {
+        AdminOpClass::Read => response,
+        AdminOpClass::Mutating => {
+            let reload_errors = reload().await;
+            if !reload_errors.is_empty() && response.status == ipc::AdminStatus::AdminSuccess as i32
+            {
+                return err_resp(
+                    ipc::AdminStatus::AdminError,
+                    format!("Daemon state reload failed: {}", reload_errors.join("; ")),
+                );
+            }
+            response
+        }
+    }
 }
 
 pub async fn handle_admin_request(
@@ -115,78 +132,72 @@ async fn execute_authorized_admin_request(
     // Serialize mutating admin operations (and their reload) with a dedicated
     // lock so concurrent RotateCsk / RemoveDevice / CompletePairing cannot
     // overwrite each other, while read-only ops and CancelPairing never wait.
-    let _mutation_guard = if is_mutating_admin_request(&request) {
-        Some(mutation_lock.lock().await)
-    } else {
-        None
+    let class = classify_admin_request(request.payload.as_ref());
+    let _mutation_guard = match class {
+        AdminOpClass::Mutating => Some(mutation_lock.lock().await),
+        AdminOpClass::Read => None,
     };
 
     let daemon = daemon_lock.read().await.clone();
+    let response = dispatch(request, &daemon, pairing_state, username).await;
 
-    settle(
-        dispatch(request, &daemon, pairing_state, username).await,
-        async {
-            let new_daemon = daemon.reload();
-            *daemon_lock.write().await = new_daemon;
+    settle(class, response, || async {
+        let (new_daemon, reload_errors) = daemon.reload();
+        *daemon_lock.write().await = new_daemon;
+        if reload_errors.is_empty() {
             tracing::info!("Daemon state reloaded after admin operation");
-        },
-    )
+        } else {
+            tracing::error!(
+                "Daemon state reload reported errors after admin operation: {}",
+                reload_errors.join("; ")
+            );
+        }
+        reload_errors
+    })
     .await
 }
 
-/// Dispatch one authorized admin request to its handler, naming the class of every arm.
+/// Dispatch one authorized admin request to its handler.
 ///
-/// Each arm says whether the request changed state ([`Handled`]); the reload that follows is
-/// [`settle`]'s single job. There is deliberately no `Some(_)` catch-all, so a new payload variant
-/// does not compile until it is given a class.
+/// There is deliberately no `Some(_)` catch-all, so a new payload variant does not compile
+/// until it is handled here and classified in [`classify_admin_request`].
 async fn dispatch(
     request: ipc::AdminRequest,
     daemon: &Arc<DaemonState>,
     pairing_state: &Arc<Mutex<Option<PairingState>>>,
     username: &str,
-) -> Handled {
+) -> ipc::AdminResponse {
     match request.payload {
         Some(ipc::admin_request::Payload::GetServers(_)) => {
-            Handled::Read(handle_get_servers(daemon, username).await)
+            handle_get_servers(daemon, username).await
         }
         Some(ipc::admin_request::Payload::StartPairing(_)) => {
             // The toggles are read per request, like `AuthSession::handle_authenticate`
             // does, so a change made in the GUI takes effect on the next attempt
             // without a daemon restart.
             let transports = EnabledTransports::from_config();
-            Handled::Read(handle_start_pairing(daemon, pairing_state, transports).await)
+            handle_start_pairing(daemon, pairing_state, transports).await
         }
         Some(ipc::admin_request::Payload::WaitForPairing(req)) => {
-            Handled::Read(handle_wait_for_pairing(pairing_state, req).await)
+            handle_wait_for_pairing(pairing_state, req).await
         }
         Some(ipc::admin_request::Payload::CompletePairing(req)) => {
-            Handled::Mutated(handle_complete_pairing(daemon, pairing_state, username, req).await)
+            handle_complete_pairing(daemon, pairing_state, username, req).await
         }
         Some(ipc::admin_request::Payload::CancelPairing(req)) => {
-            Handled::Read(handle_cancel_pairing(pairing_state, req).await)
+            handle_cancel_pairing(pairing_state, req).await
         }
         Some(ipc::admin_request::Payload::RemoveDevice(req)) => {
-            Handled::Mutated(handle_remove_device(daemon, username, req).await)
+            handle_remove_device(daemon, username, req).await
         }
-        Some(ipc::admin_request::Payload::RotateCsk(_)) => {
-            Handled::Mutated(handle_rotate_csk(daemon).await)
-        }
-        Some(ipc::admin_request::Payload::SaveConfig(req)) => {
-            Handled::Mutated(handle_save_config(daemon, req).await)
-        }
-        Some(ipc::admin_request::Payload::RecoverTpm(_)) => {
-            Handled::Mutated(handle_recover_tpm(daemon).await)
-        }
-        Some(ipc::admin_request::Payload::GetConfig(_)) => {
-            Handled::Read(handle_get_config(daemon).await)
-        }
+        Some(ipc::admin_request::Payload::RotateCsk(_)) => handle_rotate_csk(daemon).await,
+        Some(ipc::admin_request::Payload::SaveConfig(req)) => handle_save_config(daemon, req).await,
+        Some(ipc::admin_request::Payload::RecoverTpm(_)) => handle_recover_tpm(daemon).await,
+        Some(ipc::admin_request::Payload::GetConfig(_)) => handle_get_config(daemon).await,
         Some(ipc::admin_request::Payload::GetDaemonStatus(_)) => {
-            Handled::Read(handle_get_daemon_status(daemon).await)
+            handle_get_daemon_status(daemon).await
         }
-        None => Handled::Read(err_resp(
-            ipc::AdminStatus::AdminError,
-            "Empty admin request",
-        )),
+        None => err_resp(ipc::AdminStatus::AdminError, "Empty admin request"),
     }
 }
 
@@ -327,21 +338,18 @@ mod tests {
         let reloads = std::sync::atomic::AtomicUsize::new(0);
         let count_one_reload = || async {
             reloads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Vec::new()
         };
 
         // A read: answered from the in-memory snapshot, so nothing is reloaded.
-        let read = dispatch(
-            ipc::AdminRequest {
-                payload: Some(ipc::admin_request::Payload::GetDaemonStatus(
-                    ipc::GetDaemonStatusRequest {},
-                )),
-            },
-            &daemon,
-            &pairing_state,
-            "luca",
-        )
-        .await;
-        let read_reply = settle(read, count_one_reload()).await;
+        let read_req = ipc::AdminRequest {
+            payload: Some(ipc::admin_request::Payload::GetDaemonStatus(
+                ipc::GetDaemonStatusRequest {},
+            )),
+        };
+        let read_class = classify_admin_request(read_req.payload.as_ref());
+        let read = dispatch(read_req, &daemon, &pairing_state, "luca").await;
+        let read_reply = settle(read_class, read, count_one_reload).await;
         assert_eq!(read_reply.status, ipc::AdminStatus::AdminSuccess as i32);
         assert!(
             matches!(
@@ -359,18 +367,14 @@ mod tests {
         // A mutation: with no pairing session pending the handler answers an error, and the class
         // is about what the arm does to state, not about whether it succeeded — a failed mutation
         // may still have written something.
-        let mutated = dispatch(
-            ipc::AdminRequest {
-                payload: Some(ipc::admin_request::Payload::CompletePairing(
-                    ipc::CompletePairingRequest { port: None },
-                )),
-            },
-            &daemon,
-            &pairing_state,
-            "luca",
-        )
-        .await;
-        let mutated_reply = settle(mutated, count_one_reload()).await;
+        let mut_req = ipc::AdminRequest {
+            payload: Some(ipc::admin_request::Payload::CompletePairing(
+                ipc::CompletePairingRequest { port: None },
+            )),
+        };
+        let mut_class = classify_admin_request(mut_req.payload.as_ref());
+        let mutated = dispatch(mut_req, &daemon, &pairing_state, "luca").await;
+        let mutated_reply = settle(mut_class, mutated, count_one_reload).await;
         assert_eq!(
             mutated_reply.status,
             ipc::AdminStatus::AdminError as i32,
@@ -380,6 +384,21 @@ mod tests {
             reloads.load(std::sync::atomic::Ordering::SeqCst),
             1,
             "a mutating request must reload the daemon exactly once"
+        );
+    }
+
+    #[tokio::test]
+    async fn settle_reports_error_when_reload_fails() {
+        let ok = response::empty_success();
+        let reply = settle(AdminOpClass::Mutating, ok, || async {
+            vec!["CSK: Permission denied".to_string()]
+        })
+        .await;
+        assert_eq!(reply.status, ipc::AdminStatus::AdminError as i32);
+        assert!(
+            reply.error_message.contains("CSK: Permission denied"),
+            "reload failure must surface to caller: {:?}",
+            reply.error_message
         );
     }
 
@@ -644,7 +663,7 @@ mod tests {
             mgr2.add_paired_server(server.public_key.clone(), server)
                 .unwrap();
             mgr2.save_csk(&csk_inside_lock).unwrap();
-            let reloaded = dl2.read().await.reload();
+            let (reloaded, _) = dl2.read().await.reload();
             *dl2.write().await = reloaded;
             csk_inside_lock
         });

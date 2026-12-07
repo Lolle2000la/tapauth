@@ -67,6 +67,15 @@ type TransportHandles = (
     tokio::task::JoinHandle<Result<(), AuthHandlerError>>,
 );
 
+pub(crate) fn log_safe_username(username: &str) -> String {
+    let sanitized = shared::protocol::sanitize_context_string(username, 64);
+    if sanitized.is_empty() {
+        "<redacted>".to_string()
+    } else {
+        sanitized
+    }
+}
+
 pub(crate) fn clamp_pam_timeout(requested: Option<u32>, daemon_timeout_secs: u64) -> Duration {
     let daemon_max = daemon_timeout_secs.clamp(1, shared::config::MAX_PAM_TIMEOUT_SECS);
     let secs = match requested {
@@ -287,22 +296,6 @@ impl DaemonState {
             }
         };
 
-        let (csk, init_error) = match config_manager.load_csk() {
-            Ok(csk) => (Some(csk), init_error),
-            Err(e) => {
-                let error_msg = format!(
-                    "Failed to load CSK: {}. Please open tapauth-config GUI to configure keys.",
-                    e
-                );
-                tracing::error!("{}", error_msg);
-                let combined = match init_error {
-                    Some(prev) => Some(format!("{}; {}", prev, error_msg)),
-                    None => Some(error_msg),
-                };
-                (None, combined)
-            }
-        };
-
         let (paired_servers, init_error) = match config_manager.load_paired_servers() {
             Ok(servers) => (Arc::new(servers), init_error),
             Err(e) => {
@@ -316,6 +309,28 @@ impl DaemonState {
                     None => Some(error_msg),
                 };
                 (Arc::new(HashMap::new()), combined)
+            }
+        };
+
+        let (csk, init_error) = match config_manager.load_csk() {
+            Ok(csk) => (Some(csk), init_error),
+            Err(shared::config::ConfigError::InvalidConfig)
+                if paired_servers.is_empty() && !config_manager.has_csk_file() =>
+            {
+                tracing::debug!("No CSK present yet (no paired servers)");
+                (None, init_error)
+            }
+            Err(e) => {
+                let error_msg = format!(
+                    "Failed to load CSK: {}. Please open tapauth-config GUI to configure keys.",
+                    e
+                );
+                tracing::error!("{}", error_msg);
+                let combined = match init_error {
+                    Some(prev) => Some(format!("{}; {}", prev, error_msg)),
+                    None => Some(error_msg),
+                };
+                (None, combined)
             }
         };
 
@@ -365,7 +380,7 @@ impl DaemonState {
 
     /// Reload in-memory state from disk after admin configuration changes.
     /// Reuses the existing UDP socket (port changes require daemon restart).
-    pub fn reload(&self) -> Arc<DaemonState> {
+    pub fn reload(&self) -> (Arc<DaemonState>, Vec<String>) {
         let mut reload_errors = Vec::new();
 
         let keypair = match self.config_manager.load_keypair() {
@@ -377,16 +392,6 @@ impl DaemonState {
             }
         };
 
-        let csk = self
-            .config_manager
-            .load_csk()
-            .map(Some)
-            .unwrap_or_else(|e| {
-                tracing::error!("Failed to reload CSK: {}, keeping existing value", e);
-                reload_errors.push(format!("CSK: {e}"));
-                self.csk.clone()
-            });
-
         let paired_servers = self
             .config_manager
             .load_paired_servers()
@@ -397,6 +402,21 @@ impl DaemonState {
                 self.paired_servers.clone()
             });
 
+        let csk = match self.config_manager.load_csk() {
+            Ok(csk) => Some(csk),
+            Err(shared::config::ConfigError::InvalidConfig)
+                if paired_servers.is_empty() && !self.config_manager.has_csk_file() =>
+            {
+                tracing::debug!("No CSK present yet after reload (no paired servers)");
+                None
+            }
+            Err(e) => {
+                tracing::error!("Failed to reload CSK: {}, keeping existing value", e);
+                reload_errors.push(format!("CSK: {e}"));
+                self.csk.clone()
+            }
+        };
+
         let config = self.config_manager.load_config().unwrap_or_else(|e| {
             tracing::error!("Failed to reload config: {}", e);
             reload_errors.push(format!("config: {e}"));
@@ -405,14 +425,17 @@ impl DaemonState {
             }
         });
 
-        let init_error = if keypair.is_some() && csk.is_some() && reload_errors.is_empty() {
+        let init_error = if keypair.is_some()
+            && reload_errors.is_empty()
+            && (csk.is_some() || paired_servers.is_empty())
+        {
             None
         } else {
             let mut parts = Vec::new();
             if keypair.is_none() {
                 parts.push("Keypair unavailable".to_string());
             }
-            if csk.is_none() {
+            if csk.is_none() && !paired_servers.is_empty() {
                 parts.push("CSK unavailable".to_string());
             }
             if !reload_errors.is_empty() {
@@ -424,21 +447,24 @@ impl DaemonState {
             ))
         };
 
-        Arc::new(DaemonState {
-            config_manager: self.config_manager.clone(),
-            paired_servers,
-            keypair,
-            csk,
-            hostname: config.hostname,
-            udp_socket: self.udp_socket.clone(),
-            udp_dispatcher: self.udp_dispatcher.clone(),
-            init_error,
-            warned_incompatible_servers: self.warned_incompatible_servers.clone(),
-        })
+        (
+            Arc::new(DaemonState {
+                config_manager: self.config_manager.clone(),
+                paired_servers,
+                keypair,
+                csk,
+                hostname: config.hostname,
+                udp_socket: self.udp_socket.clone(),
+                udp_dispatcher: self.udp_dispatcher.clone(),
+                init_error,
+                warned_incompatible_servers: self.warned_incompatible_servers.clone(),
+            }),
+            reload_errors,
+        )
     }
 }
 
-type CancelRegistry = Arc<Mutex<HashMap<String, oneshot::Sender<()>>>>;
+pub(crate) type CancelRegistry = Arc<Mutex<HashMap<String, oneshot::Sender<()>>>>;
 
 /// Per-request authentication session
 pub struct AuthSession {
@@ -606,17 +632,20 @@ impl AuthSession {
         let allowed_servers = self.authorize(&paired_servers);
 
         if allowed_servers.is_empty() {
-            tracing::warn!("No paired servers authorized for user: {}", self.username);
+            tracing::warn!(
+                "No paired servers authorized for user: {}",
+                log_safe_username(&self.username)
+            );
             return Ok(self.response(
                 ipc::PamOutcome::Ignore,
-                format!("No servers authorized for user {}", self.username),
+                "No servers authorized for this user".to_string(),
             ));
         }
 
         tracing::info!(
             "{} server(s) authorized for user {}",
             allowed_servers.len(),
-            self.username
+            log_safe_username(&self.username)
         );
 
         // Compute the overall attempt deadline before firewall / BlueZ setup so
@@ -712,7 +741,7 @@ impl AuthSession {
             Err(AuthHandlerError::ExplicitDenial) => {
                 tracing::warn!(
                     "Authentication explicitly denied by user for: {}",
-                    self.username
+                    log_safe_username(&self.username)
                 );
                 Ok(self.response(
                     ipc::PamOutcome::Denied,
@@ -720,7 +749,10 @@ impl AuthSession {
                 ))
             }
             Err(AuthHandlerError::Timeout) => {
-                tracing::warn!("Authentication timeout for user {}", self.username);
+                tracing::warn!(
+                    "Authentication timeout for user {}",
+                    log_safe_username(&self.username)
+                );
                 Ok(self.response(
                     ipc::PamOutcome::Timeout,
                     "Authentication timeout".to_string(),
@@ -997,10 +1029,14 @@ impl AuthSession {
             }
             tokio::select! {
                 _ = &mut deadline_sleep => {
-                    ble_abort.abort();
-                    udp_abort.abort();
-                    let _ = ble_handle.await;
-                    let _ = udp_handle.await;
+                    if !ble_failed {
+                        ble_abort.abort();
+                        let _ = ble_handle.await;
+                    }
+                    if !udp_failed {
+                        udp_abort.abort();
+                        let _ = udp_handle.await;
+                    }
                     if let Some(ble) = ble_transport {
                         let _ = ble.finalize().await;
                     }
@@ -1206,7 +1242,7 @@ impl AuthSession {
         let rid = self.request_id.as_deref().unwrap_or("-");
         tracing::info!(
             "Authentication cancelled (user={}, id={})",
-            self.username,
+            log_safe_username(&self.username),
             rid
         );
 
@@ -3025,5 +3061,117 @@ pub(crate) mod tests {
             clamp_pam_timeout(Some(u32::MAX), 9_999),
             Duration::from_secs(shared::config::MAX_PAM_TIMEOUT_SECS)
         );
+    }
+
+    #[cfg(feature = "ble")]
+    struct ImmediateFailTransport;
+
+    #[cfg(feature = "ble")]
+    impl Transport for ImmediateFailTransport {
+        async fn send_request(&self, _packet: &EncryptedPacket) -> Result<(), AuthHandlerError> {
+            Err(AuthHandlerError::TransportDisabled)
+        }
+
+        async fn receive_response(
+            &self,
+            _timeout: Duration,
+            _csk_meta: &CskMetadata,
+        ) -> Result<ReceiveResult, AuthHandlerError> {
+            Err(AuthHandlerError::TransportDisabled)
+        }
+
+        async fn send_confirmation(
+            &self,
+            _packet: &EncryptedPacket,
+            _csk_meta: &CskMetadata,
+        ) -> Result<(), AuthHandlerError> {
+            Ok(())
+        }
+
+        async fn send_cancel(&self, _packet: &EncryptedPacket) -> Result<(), AuthHandlerError> {
+            Ok(())
+        }
+
+        async fn finalize(&self) -> Result<(), AuthHandlerError> {
+            Ok(())
+        }
+    }
+
+    #[cfg(feature = "ble")]
+    #[tokio::test]
+    async fn deadline_returns_timeout_when_ble_already_disabled() {
+        let (phone_a, _phone_b, _key_a, _key_b) = two_phones();
+        let mut paired = HashMap::new();
+        paired.insert("phone-a".to_string(), phone_a);
+        let state = Arc::new(test_state(paired.clone()).await);
+        let csk = state.csk.clone().unwrap();
+        let mut session = AuthSession::new(state, "bob".to_string(), caller(), true).unwrap();
+        session.authorize(&paired);
+        let csk_meta = session.csk_meta;
+        let (udp, _udp_tx) =
+            PermitAndLateGrantTransport::new(Arc::new(tokio::sync::Mutex::new(())));
+        let req = create_encrypted_packet_with_csk_nonce(
+            &csk,
+            csk_meta.symmetric_algorithm,
+            csk_meta.hash_algorithm,
+            &wrap_auth_request(
+                create_auth_request_with_challenge("bob", "host", &[0x66u8; 32]).unwrap(),
+            ),
+        )
+        .unwrap();
+        let cancel = session.create_cancel_packet().unwrap();
+        let (_cancel_tx, cancel_rx) = oneshot::channel();
+        let no_ble: Option<Arc<ImmediateFailTransport>> = None;
+
+        let res = session
+            .race_transports(
+                &no_ble,
+                &udp,
+                &req,
+                cancel_rx,
+                &cancel,
+                tokio::time::Instant::now() + Duration::from_millis(50),
+            )
+            .await;
+        assert!(matches!(res, Err(AuthHandlerError::Timeout)));
+    }
+
+    #[cfg(feature = "ble")]
+    #[tokio::test]
+    async fn deadline_returns_timeout_when_udp_already_failed() {
+        let (phone_a, _phone_b, _key_a, _key_b) = two_phones();
+        let mut paired = HashMap::new();
+        paired.insert("phone-a".to_string(), phone_a);
+        let state = Arc::new(test_state(paired.clone()).await);
+        let csk = state.csk.clone().unwrap();
+        let mut session = AuthSession::new(state, "bob".to_string(), caller(), true).unwrap();
+        session.authorize(&paired);
+        let csk_meta = session.csk_meta;
+        let (ble, _ble_tx) =
+            PermitAndLateGrantTransport::new(Arc::new(tokio::sync::Mutex::new(())));
+        let udp = Arc::new(ImmediateFailTransport);
+        let req = create_encrypted_packet_with_csk_nonce(
+            &csk,
+            csk_meta.symmetric_algorithm,
+            csk_meta.hash_algorithm,
+            &wrap_auth_request(
+                create_auth_request_with_challenge("bob", "host", &[0x67u8; 32]).unwrap(),
+            ),
+        )
+        .unwrap();
+        let cancel = session.create_cancel_packet().unwrap();
+        let (_cancel_tx, cancel_rx) = oneshot::channel();
+
+        let res = session
+            .race_transports(
+                &Some(ble),
+                &udp,
+                &req,
+                cancel_rx,
+                &cancel,
+                tokio::time::Instant::now() + Duration::from_millis(50),
+            )
+            .await;
+        assert!(matches!(res, Err(AuthHandlerError::Timeout)));
     }
 }

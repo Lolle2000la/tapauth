@@ -209,6 +209,27 @@ async fn handle_conn(
     write_response(&mut stream, &envelope_pam_response(response), "Client").await
 }
 
+struct CancelRegistryGuard {
+    request_id: String,
+    registry: crate::auth_handler::CancelRegistry,
+}
+
+impl Drop for CancelRegistryGuard {
+    fn drop(&mut self) {
+        if let Ok(mut reg) = self.registry.try_lock() {
+            reg.remove(&self.request_id);
+        } else {
+            let registry = self.registry.clone();
+            let request_id = std::mem::take(&mut self.request_id);
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    registry.lock().await.remove(&request_id);
+                });
+            }
+        }
+    }
+}
+
 async fn handle_pam_authenticate(
     req: ipc::PamAuthenticateRequest,
     daemon: &Arc<DaemonState>,
@@ -216,6 +237,26 @@ async fn handle_pam_authenticate(
     caller_pid: i32,
     caller_uid: u32,
 ) -> ipc::PamAuthenticateResponse {
+    if caller_uid != 0 {
+        let peer_matches = match nix::unistd::User::from_uid(nix::unistd::Uid::from_raw(caller_uid))
+        {
+            Ok(Some(user)) => user.name == req.username,
+            _ => false,
+        };
+        if !peer_matches {
+            tracing::warn!(
+                "Refusing cross-user PAM auth request from uid={} for user '{}'",
+                caller_uid,
+                crate::auth_handler::log_safe_username(&req.username)
+            );
+            return ipc::PamAuthenticateResponse {
+                outcome: ipc::PamOutcome::Ignore as i32,
+                detail: "No servers authorized for this user".to_string(),
+                challenge: Vec::new(),
+            };
+        }
+    }
+
     let bucket_key = crate::peer_identity::attempt_bucket_key(caller_pid, caller_uid);
 
     let Some(_uid_guard) = UidAttemptGuard::try_acquire(
@@ -260,7 +301,7 @@ async fn handle_pam_authenticate(
             .unwrap_or(0);
         tracing::warn!(
             "Duplicate authentication request for user '{}' (bucket {}) within {}ms - ignoring",
-            req.username,
+            crate::auth_handler::log_safe_username(&req.username),
             bucket_key,
             elapsed_ms
         );
@@ -280,6 +321,10 @@ async fn handle_pam_authenticate(
     let caller = caller_context::CallerContext::resolve(caller_pid, &req);
     let tty_present = req.tty_present;
 
+    let _cancel_guard = CancelRegistryGuard {
+        request_id: req.request_id.clone(),
+        registry: server_state.cancel_registry.clone(),
+    };
     let timeout = Some(req.timeout_seconds);
     let response = match AuthSession::new(daemon.clone(), req.username.clone(), caller, tty_present)
     {
@@ -530,7 +575,7 @@ mod tests {
         assert_eq!(registry_ids(&state).await, vec!["req-done".to_string()]);
 
         let response =
-            handle_pam_authenticate(pam_request("req-done"), &daemon, &state, 1, 1000).await;
+            handle_pam_authenticate(pam_request("req-done"), &daemon, &state, 1, 0).await;
 
         assert_eq!(
             response.outcome,
@@ -569,7 +614,7 @@ mod tests {
         }
 
         let response =
-            handle_pam_authenticate(pam_request("req-done"), &daemon, &state, 1, 1000).await;
+            handle_pam_authenticate(pam_request("req-done"), &daemon, &state, 1, 0).await;
         assert_eq!(response.outcome, ipc::PamOutcome::Ignore as i32);
 
         assert_eq!(
@@ -666,7 +711,7 @@ mod tests {
     #[tokio::test]
     async fn per_uid_concurrent_attempt_cap_refuses_excess_and_releases_on_drop() {
         let (state, daemon) = test_server_state().await;
-        let uid = 1000u32;
+        let uid = 0u32;
 
         let mut held = Vec::new();
         for _ in 0..MAX_CONCURRENT_ATTEMPTS_PER_LOGIN_UID {
@@ -702,7 +747,7 @@ mod tests {
             process_name: "sudo".to_string(),
             tty_present: true,
         };
-        let resp = handle_pam_authenticate(req, &daemon, &state, 0, uid).await;
+        let resp = handle_pam_authenticate(req, &daemon, &state, 0, 0).await;
         assert_eq!(resp.outcome, ipc::PamOutcome::Ignore as i32);
         assert!(
             resp.detail
@@ -753,5 +798,22 @@ mod tests {
             .is_none(),
             "global ceiling must refuse excess attempts even for a fresh bucket"
         );
+    }
+
+    #[tokio::test]
+    async fn non_root_caller_cannot_authenticate_other_username() {
+        let (state, daemon) = test_server_state().await;
+        let non_root_uid = nix::unistd::Uid::current().as_raw().max(1);
+        let req = ipc::PamAuthenticateRequest {
+            username: "root".to_string(),
+            pam_service: "sudo".to_string(),
+            timeout_seconds: 10,
+            request_id: "req-cross-user".to_string(),
+            process_name: "sudo".to_string(),
+            tty_present: true,
+        };
+        let resp = handle_pam_authenticate(req, &daemon, &state, 0, non_root_uid).await;
+        assert_eq!(resp.outcome, ipc::PamOutcome::Ignore as i32);
+        assert_eq!(resp.detail, "No servers authorized for this user");
     }
 }

@@ -175,11 +175,10 @@ pub(super) async fn handle_get_config(daemon: &Arc<DaemonState>) -> ipc::AdminRe
 
 pub(super) async fn handle_get_daemon_status(daemon: &Arc<DaemonState>) -> ipc::AdminResponse {
     let tpm_enabled = cfg!(feature = "tpm");
-    let tpm_error = if tpm_enabled && daemon.keypair.is_none() {
-        daemon
-            .get_init_error()
-            .unwrap_or("TPM key unseal failed")
-            .to_string()
+    let tpm_error = if let Some(err) = daemon.get_init_error() {
+        err.to_string()
+    } else if tpm_enabled && daemon.keypair.is_none() {
+        "TPM key unseal failed".to_string()
     } else {
         String::new()
     };
