@@ -325,15 +325,17 @@ impl TapAuthConfig {
     pub fn save_to_path<P: AsRef<Path>>(&self, path: P) -> std::io::Result<()> {
         let path = path.as_ref();
 
-        // Ensure parent directory exists
+        // Ensure parent directory exists (avoid EACCES if parent is root-owned 0755).
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
+            if !parent.exists() {
+                fs::create_dir_all(parent)?;
+            }
         }
 
         let contents = toml::to_string_pretty(self)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
 
-        crate::config::storage::write_atomic(path, contents.as_bytes(), 0o644, false).map_err(
+        crate::config::storage::write_config_file(path, contents.as_bytes()).map_err(
             |e| match e {
                 crate::config::ConfigError::Io(io_err) => io_err,
                 other => std::io::Error::new(std::io::ErrorKind::PermissionDenied, other),
@@ -400,12 +402,14 @@ impl TapAuthConfig {
             .unwrap_or(true);
 
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
+            if !parent.exists() {
+                fs::create_dir_all(parent)?;
+            }
         }
         let contents = toml::to_string_pretty(&table)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
 
-        crate::config::storage::write_atomic(path, contents.as_bytes(), 0o644, false).map_err(
+        crate::config::storage::write_config_file(path, contents.as_bytes()).map_err(
             |e| match e {
                 crate::config::ConfigError::Io(io_err) => io_err,
                 other => std::io::Error::new(std::io::ErrorKind::PermissionDenied, other),
@@ -747,5 +751,51 @@ unknown_future_key = "keep-me"
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn update_file_at_path_succeeds_in_non_writable_parent_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct RestoreDirPerms(std::path::PathBuf);
+        impl Drop for RestoreDirPerms {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let dir =
+            std::env::temp_dir().join(format!("tapauth-b1-eacces-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let _guard = RestoreDirPerms(dir.clone());
+
+        let path = dir.join("config.toml");
+        fs::write(&path, "udp_port = 36692\nenable_ble = true\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+
+        // Simulate packaged `/etc/tapauth` (non-writable directory for daemon user).
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+
+        let (ble, net) = TapAuthConfig::update_file_at_path(&path, 36693, Some(false), Some(true))
+            .expect("in-place fallback must succeed when parent dir is not writable");
+        assert!(!ble);
+        assert!(net);
+
+        let updated = fs::read_to_string(&path).unwrap();
+        let parsed: toml::Table = toml::from_str(&updated).unwrap();
+        assert_eq!(
+            parsed.get("udp_port").and_then(|v| v.as_integer()),
+            Some(36693)
+        );
+        assert_eq!(
+            parsed.get("enable_ble").and_then(|v| v.as_bool()),
+            Some(false)
+        );
+        assert_eq!(
+            parsed.get("enable_network").and_then(|v| v.as_bool()),
+            Some(true)
+        );
     }
 }

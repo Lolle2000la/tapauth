@@ -15,9 +15,6 @@ use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-
-static ATOMIC_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Get active state/config directory (allows override via TAPAUTH_STATE_DIR in development/testing)
 pub fn get_config_dir() -> PathBuf {
@@ -120,17 +117,88 @@ pub fn write_atomic(
     mode: u32,
     chown_tapauthd: bool,
 ) -> Result<(), ConfigError> {
+    write_atomic_with_hook(path, data, mode, chown_tapauthd, || Ok(()))
+}
+
+/// Write a non-secret configuration file (`0644`, `tapauthd:tapauthd` when invoked
+/// as root).
+///
+/// Prefers an atomic temp-file + `rename` via [`write_atomic`], and falls back to
+/// an in-place `write + truncate + fsync` on an existing file when creating the
+/// sibling temp file fails with `PermissionDenied` (for example on packaged
+/// `/etc/tapauth/config.toml`, where `/etc/tapauth` is `0755 root:root` and
+/// `config.toml` is `0644 tapauthd:tapauthd`).
+pub fn write_config_file(path: &Path, data: &[u8]) -> Result<(), ConfigError> {
+    match write_atomic(path, data, 0o644, true) {
+        Ok(()) => Ok(()),
+        Err(ConfigError::Io(ref err))
+            if err.kind() == std::io::ErrorKind::PermissionDenied && path.exists() =>
+        {
+            tracing::debug!(
+                "write_config_file: parent dir is not writable for {:?}; falling back to in-place write",
+                path
+            );
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(path)?;
+            file.write_all(data)?;
+            file.sync_all()?;
+            Ok(())
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn write_atomic_with_hook<F>(
+    path: &Path,
+    data: &[u8],
+    mode: u32,
+    chown_tapauthd: bool,
+    pre_rename_hook: F,
+) -> Result<(), ConfigError>
+where
+    F: FnOnce() -> Result<(), ConfigError>,
+{
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("state");
-    let seq = ATOMIC_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+
+    const MAX_TEMP_ATTEMPTS: usize = 8;
+    let (mut file, tmp_path) = {
+        let mut opened = None;
+        for attempt in 0..MAX_TEMP_ATTEMPTS {
+            let mut rand_bytes = [0u8; 8];
+            getrandom::fill(&mut rand_bytes)
+                .map_err(|e| ConfigError::Io(std::io::Error::other(e.to_string())))?;
+            let candidate = parent.join(format!(".{file_name}.tmp.{}", hex::encode(rand_bytes)));
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(mode)
+                .open(&candidate)
+            {
+                Ok(f) => {
+                    opened = Some((f, candidate));
+                    break;
+                }
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::AlreadyExists
+                        && attempt + 1 < MAX_TEMP_ATTEMPTS =>
+                {
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        opened.ok_or_else(|| {
+            ConfigError::Io(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "failed to allocate unique temporary file",
+            ))
+        })?
+    };
 
     let write_res = (|| -> Result<(), ConfigError> {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(mode)
-            .open(&tmp_path)?;
         file.write_all(data)?;
         file.sync_all()?;
         drop(file);
@@ -141,6 +209,8 @@ pub fn write_atomic(
         if chown_tapauthd && !is_euid_tapauthd() {
             chown_to_tapauthd(&tmp_path)?;
         }
+
+        pre_rename_hook()?;
 
         fs::rename(&tmp_path, path)?;
 
@@ -227,11 +297,29 @@ mod tests {
         let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
 
-        // Simulate a crash before rename: an incomplete temp file alongside the live path.
-        let orphan_tmp = dir.join(".csk.key.tmp.99999.0");
-        fs::write(&orphan_tmp, b"partial").unwrap();
+        // Inject a failure after writing+fsyncing the temp file and before fs::rename.
+        let err = write_atomic_with_hook(&target, b"partial-overwrite", 0o600, false, || {
+            Err(ConfigError::Io(std::io::Error::other(
+                "simulated crash before rename",
+            )))
+        });
+        assert!(err.is_err());
 
+        // Original bytes and mode must survive intact, and the temp file must be cleaned up.
         assert_eq!(fs::read(&target).unwrap(), b"initial-secret");
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "failed atomic write must clean up its temp file"
+        );
 
         write_atomic(&target, b"rotated-secret", 0o600, false).unwrap();
         assert_eq!(fs::read(&target).unwrap(), b"rotated-secret");
