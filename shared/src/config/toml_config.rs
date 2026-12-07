@@ -254,6 +254,117 @@ impl TapAuthConfig {
         Self::load_from_path(DEFAULT_CONFIG_PATH)
     }
 
+    /// Strict loader that surfaces read/parse errors instead of silently falling back to defaults.
+    ///
+    /// Returns `Ok(Self::default())` only when the config file does not exist (`NotFound`).
+    /// Security-sensitive callers (such as `use_tpm` checks in `load_keypair`/`save_keypair`) must
+    /// use this rather than [`Self::load`] so a typo cannot silently downgrade TPM mode.
+    pub fn try_load() -> Result<Self, super::ConfigError> {
+        #[cfg(any(feature = "dev-state-override", test))]
+        if let Ok(state_dir) = std::env::var("TAPAUTH_STATE_DIR") {
+            let config_path = std::path::Path::new(&state_dir).join("config.toml");
+            if config_path.exists() {
+                return Self::try_load_from_path(config_path);
+            }
+        }
+        Self::try_load_from_path(DEFAULT_CONFIG_PATH)
+    }
+
+    pub fn try_load_from_path<P: AsRef<Path>>(path: P) -> Result<Self, super::ConfigError> {
+        let path = path.as_ref();
+        let backup = if path == Path::new(DEFAULT_CONFIG_PATH) {
+            Some(super::storage::config_backup_path())
+        } else {
+            None
+        };
+        Self::try_load_from_path_with_backup(path, backup.as_deref())
+    }
+
+    pub(crate) fn try_load_from_path_with_backup(
+        path: &Path,
+        backup_path: Option<&Path>,
+    ) -> Result<Self, super::ConfigError> {
+        let contents = match fs::read_to_string(path) {
+            Ok(c) => c,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                tracing::debug!("Config file {:?} not found; using defaults.", path);
+                return Ok(Self::default());
+            }
+            Err(e) => {
+                tracing::error!("Failed to read config from {:?}: {}", path, e);
+                return Err(super::ConfigError::Io(e));
+            }
+        };
+
+        if contents.trim().is_empty() {
+            if let Some(backup) = backup_path {
+                if let Ok(backup_text) = fs::read_to_string(backup) {
+                    if !backup_text.trim().is_empty() {
+                        if let Ok(config) = toml::from_str::<TapAuthConfig>(&backup_text) {
+                            tracing::warn!(
+                                "Config file {:?} is empty; recovered from backup snapshot {:?}",
+                                path,
+                                backup
+                            );
+                            return Ok(config);
+                        }
+                    }
+                }
+            }
+            tracing::debug!(
+                "Config file {:?} is empty with no backup (fresh install); using defaults.",
+                path
+            );
+            return Ok(Self::default());
+        } else {
+            match toml::from_str::<TapAuthConfig>(&contents) {
+                Ok(config) => {
+                    #[cfg(feature = "tpm")]
+                    tracing::info!(
+                        "Loaded config from {:?}: pam_timeout={}s, udp_port={}, enable_network={}, enable_ble={}, use_tpm={}, tpm_pcr_policy={:?}",
+                        path,
+                        config.pam_operation_timeout_secs,
+                        config.udp_port,
+                        config.enable_network,
+                        config.enable_ble,
+                        config.use_tpm,
+                        config.tpm_pcr_policy
+                    );
+                    #[cfg(not(feature = "tpm"))]
+                    tracing::info!(
+                        "Loaded config from {:?}: pam_timeout={}s, udp_port={}, enable_network={}, enable_ble={}",
+                        path,
+                        config.pam_operation_timeout_secs,
+                        config.udp_port,
+                        config.enable_network,
+                        config.enable_ble,
+                    );
+                    return Ok(config);
+                }
+                Err(e) => {
+                    tracing::error!("Failed to parse config from {:?}: {}.", path, e);
+                }
+            }
+        }
+
+        if let Some(backup) = backup_path {
+            if let Ok(backup_text) = fs::read_to_string(backup) {
+                if !backup_text.trim().is_empty() {
+                    if let Ok(config) = toml::from_str::<TapAuthConfig>(&backup_text) {
+                        tracing::warn!(
+                            "Recovered config for {:?} from backup snapshot {:?}",
+                            path,
+                            backup
+                        );
+                        return Ok(config);
+                    }
+                }
+            }
+        }
+
+        Err(super::ConfigError::InvalidConfig)
+    }
+
     fn active_save_path() -> std::path::PathBuf {
         #[cfg(any(feature = "dev-state-override", test))]
         if let Ok(state_dir) = std::env::var("TAPAUTH_STATE_DIR") {
@@ -281,71 +392,13 @@ impl TapAuthConfig {
     }
 
     pub(crate) fn load_from_path_with_backup(path: &Path, backup_path: Option<&Path>) -> Self {
-        // If file doesn't exist or can't be read, use defaults (or backup if primary missing/corrupt)
-        let contents = match fs::read_to_string(path) {
-            Ok(c) => Some(c),
-            Err(e) => {
-                tracing::debug!(
-                    "Could not read config from {:?}: {}. Using defaults.",
-                    path,
-                    e
-                );
-                return Self::default();
-            }
-        };
-
-        if let Some(ref text) = contents {
-            if text.trim().is_empty() {
-                tracing::warn!("Config file {:?} is empty.", path);
-            } else {
-                match toml::from_str::<TapAuthConfig>(text) {
-                    Ok(config) => {
-                        #[cfg(feature = "tpm")]
-                        tracing::info!(
-                            "Loaded config from {:?}: pam_timeout={}s, udp_port={}, enable_network={}, enable_ble={}, use_tpm={}, tpm_pcr_policy={:?}",
-                            path,
-                            config.pam_operation_timeout_secs,
-                            config.udp_port,
-                            config.enable_network,
-                            config.enable_ble,
-                            config.use_tpm,
-                            config.tpm_pcr_policy
-                        );
-                        #[cfg(not(feature = "tpm"))]
-                        tracing::info!(
-                            "Loaded config from {:?}: pam_timeout={}s, udp_port={}, enable_network={}, enable_ble={}",
-                            path,
-                            config.pam_operation_timeout_secs,
-                            config.udp_port,
-                            config.enable_network,
-                            config.enable_ble,
-                        );
-                        return config;
-                    }
-                    Err(e) => {
-                        tracing::warn!("Failed to parse config from {:?}: {}.", path, e);
-                    }
-                }
+        match Self::try_load_from_path_with_backup(path, backup_path) {
+            Ok(cfg) => cfg,
+            Err(_) => {
+                tracing::warn!("Using default configuration for {:?}", path);
+                Self::default()
             }
         }
-
-        if let Some(backup) = backup_path {
-            if let Ok(backup_text) = fs::read_to_string(backup) {
-                if !backup_text.trim().is_empty() {
-                    if let Ok(config) = toml::from_str::<TapAuthConfig>(&backup_text) {
-                        tracing::warn!(
-                            "Recovered config for {:?} from backup snapshot {:?}",
-                            path,
-                            backup
-                        );
-                        return config;
-                    }
-                }
-            }
-        }
-
-        tracing::warn!("Using default configuration for {:?}", path);
-        Self::default()
     }
 
     /// Save configuration to a file
@@ -859,12 +912,27 @@ unknown_future_key = "keep-me"
         assert_eq!(recovered_corrupt.udp_port, 41234);
         assert!(!recovered_corrupt.enable_ble);
 
-        // Empty primary with no backup falls back to defaults.
+        // Empty primary with no backup (fresh tmpfiles install) returns defaults.
         let _ = fs::remove_file(&backup);
         fs::write(&primary, "").unwrap();
-        let defaulted = TapAuthConfig::load_from_path_with_backup(&primary, Some(&backup));
-        assert_eq!(defaulted.udp_port, DEFAULT_UDP_PORT);
-        assert!(defaulted.enable_ble);
+        let empty_defaulted =
+            TapAuthConfig::try_load_from_path_with_backup(&primary, Some(&backup))
+                .expect("empty primary with no backup must return defaults");
+        assert_eq!(empty_defaulted.udp_port, DEFAULT_UDP_PORT);
+        assert!(empty_defaulted.enable_ble);
+
+        // Corrupt (non-empty) primary with no backup fails closed on try_load.
+        fs::write(&primary, "use_tpm = tru").unwrap();
+        assert!(matches!(
+            TapAuthConfig::try_load_from_path_with_backup(&primary, Some(&backup)),
+            Err(crate::config::ConfigError::InvalidConfig)
+        ));
+
+        // Missing primary file returns Ok(default) on try_load.
+        let _ = fs::remove_file(&primary);
+        let missing_ok = TapAuthConfig::try_load_from_path_with_backup(&primary, Some(&backup))
+            .expect("missing primary config must return defaults");
+        assert_eq!(missing_ok.udp_port, DEFAULT_UDP_PORT);
 
         let _ = fs::remove_dir_all(&dir);
     }

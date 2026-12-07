@@ -140,6 +140,15 @@ pub(super) fn config_backup_path() -> PathBuf {
 /// state directory so [`super::TapAuthConfig::load_from_path`] can recover if the
 /// process is killed mid-write.
 pub fn write_config_file(path: &Path, data: &[u8]) -> Result<(), ConfigError> {
+    let backup = (path == Path::new(super::DEFAULT_CONFIG_PATH)).then(config_backup_path);
+    write_config_file_with_backup(path, data, backup.as_deref())
+}
+
+pub(super) fn write_config_file_with_backup(
+    path: &Path,
+    data: &[u8],
+    backup_path: Option<&Path>,
+) -> Result<(), ConfigError> {
     match write_atomic(path, data, 0o644, true) {
         Ok(()) => Ok(()),
         Err(ConfigError::Io(ref err))
@@ -149,16 +158,18 @@ pub fn write_config_file(path: &Path, data: &[u8]) -> Result<(), ConfigError> {
                 "write_config_file: parent dir is not writable for {:?}; snapshotting backup and falling back to in-place write",
                 path
             );
-            if let Ok(prev) = fs::read(path) {
+            if let Some(backup) = backup_path {
+                let prev = fs::read(path)?;
                 if !prev.is_empty() {
-                    let backup = config_backup_path();
-                    if let Err(backup_err) = write_atomic(&backup, &prev, 0o600, true) {
-                        tracing::warn!(
-                            "Failed to write config backup {:?} before in-place update: {}",
+                    write_atomic(backup, &prev, 0o600, true).map_err(|backup_err| {
+                        tracing::error!(
+                            "Aborting in-place write to {:?}: failed to write backup {:?}: {}",
+                            path,
                             backup,
                             backup_err
                         );
-                    }
+                        backup_err
+                    })?;
                 }
             }
             let mut file = fs::OpenOptions::new()
@@ -351,5 +362,40 @@ mod tests {
             0o600
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn in_place_fallback_aborts_without_truncating_when_backup_fails() {
+        struct RestoreDir(PathBuf);
+        impl Drop for RestoreDir {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let dir =
+            std::env::temp_dir().join(format!("tapauth-cfg02-backup-abort-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let _guard = RestoreDir(dir.clone());
+
+        let target = dir.join("config.toml");
+        let original = b"udp_port = 36692\nuse_tpm = true\n";
+        fs::write(&target, original).unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
+
+        // Simulate root-owned 0755 /etc/tapauth so write_atomic hits PermissionDenied.
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+
+        // Point backup into a non-existent directory so write_atomic(backup) fails.
+        let bad_backup = dir.join("missing-subdir/config.toml.bak");
+        let err = write_config_file_with_backup(&target, b"udp_port = 40000\n", Some(&bad_backup));
+        assert!(err.is_err(), "failed backup must abort in-place write");
+        assert_eq!(
+            fs::read(&target).unwrap(),
+            original,
+            "target must not be truncated or modified when backup fails"
+        );
     }
 }

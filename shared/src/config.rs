@@ -250,7 +250,7 @@ impl ClientConfigManager {
         // Try TPM if enabled and feature compiled in
         #[cfg(feature = "tpm")]
         {
-            let toml_config = TapAuthConfig::load();
+            let toml_config = TapAuthConfig::try_load()?;
             if toml_config.use_tpm {
                 let tpm_key_path = self.config_dir.join(format!("{}.tpm", CLIENT_KEY_FILE));
 
@@ -313,7 +313,7 @@ impl ClientConfigManager {
 
         #[cfg(feature = "tpm")]
         {
-            let toml_config = TapAuthConfig::load();
+            let toml_config = TapAuthConfig::try_load()?;
             if toml_config.use_tpm {
                 // TPM-only mode: seal with TPM, no plaintext backup
                 if !crate::tpm::is_tpm_available() {
