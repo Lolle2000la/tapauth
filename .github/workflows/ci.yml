@@ -54,14 +54,16 @@ jobs:
           for mode in summary race-prompts helper-order; do
             TAPAUTH_E2E_SELFTEST="$mode" bash scripts/test-e2e.sh
           done
-          set +e
-          TAPAUTH_E2E_SELFTEST=fail-after-record bash scripts/test-e2e.sh
-          rc=$?
-          set -e
-          if [ "$rc" -ne 1 ]; then
-            echo "fail-after-record exited $rc (expected 1)"
-            exit 1
-          fi
+          for fail_mode in fail-after-record systemd-skip; do
+            set +e
+            TAPAUTH_E2E_SELFTEST="$fail_mode" bash scripts/test-e2e.sh
+            rc=$?
+            set -e
+            if [ "$rc" -ne 1 ]; then
+              echo "$fail_mode exited $rc (expected 1)"
+              exit 1
+            fi
+          done
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -90,6 +92,9 @@ jobs:
 
       - name: Run clippy (default features)
         run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: "Run clippy (shared JNI FFI)"
+        run: cargo clippy -p shared --features jni --all-targets -- -D warnings
 
       - name: "Run clippy (dev sandbox, fallback-socket)"
         run: cargo clippy -p tapauthd --features fallback-socket --all-targets -- -D warnings
@@ -194,6 +199,9 @@ jobs:
 
       - name: Run tests for shared library (with jni feature)
         run: cargo test --manifest-path shared/Cargo.toml --features jni --verbose
+
+      - name: Run tests for shared library (with tpm feature)
+        run: cargo test -p shared --features tpm --verbose
 
       # The wire-level half of the spoofed-source pair
       # (`transport::udp::tests::a_spoofed_source_on_the_wire_is_not_recorded`)

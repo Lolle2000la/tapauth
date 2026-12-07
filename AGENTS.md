@@ -35,6 +35,7 @@ cargo build --workspace
 
 cargo test --manifest-path shared/Cargo.toml
 cargo test --manifest-path shared/Cargo.toml --features jni
+cargo test -p shared --features tpm
 # The one CI step that *runs* the dev-udp-loopback wire test
 # (transport::udp::tests::a_spoofed_source_on_the_wire_is_not_recorded). The test
 # is behind `#[cfg(feature = "dev-udp-loopback")]` in
@@ -51,6 +52,7 @@ cargo test --workspace
 cargo fmt --all -- --check
 cargo check --manifest-path fuzz/Cargo.toml --bins --locked
 cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy -p shared --features jni --all-targets -- -D warnings
 cargo clippy -p tapauthd --features fallback-socket --all-targets -- -D warnings
 cargo clippy -p tapauthd --no-default-features --features ble,dev-udp-loopback,dev-polkit-bypass --all-targets -- -D warnings
 cargo clippy -p tapauthd --features dev-state-override --all-targets -- -D warnings

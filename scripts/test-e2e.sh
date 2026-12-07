@@ -628,6 +628,11 @@ helper_order_violations() {
 #     (a bare call before the definition; the `X=$(helper)` assignment shape
 #     that broke CI; a call inside a function that is itself reached too early).
 #
+#   TAPAUTH_E2E_SELFTEST=systemd-skip
+#     Mark every registered phase passed except one skipped phase under
+#     E2E_DAEMON_MODE=systemd and call finish_suite. Must exit 1 because systemd
+#     mode forbids any skipped phases.
+#
 # Placed before cleanup() is trapped and before any environment is touched, so a
 # dry run cannot alter the host.
 case "${TAPAUTH_E2E_SELFTEST:-}" in
@@ -907,8 +912,19 @@ EOF
         echo "✅ HELPER-ORDER SELF-TEST PASSED: 3 accepted (defined-first, late caller, unreached caller), 3 rejected (bare call before definition, assignment call before definition, early caller)."
         exit 0
         ;;
+    systemd-skip)
+        for selftest_id in "${PHASE_ORDER[@]}"; do
+            if [ "$selftest_id" = "2c" ]; then
+                phase_skip "2c" "stub: skipped in systemd mode"
+            else
+                phase_pass "$selftest_id" "stub: passed"
+            fi
+        done
+        E2E_DAEMON_MODE=systemd
+        finish_suite
+        ;;
     *)
-        echo "❌ ERROR: unknown TAPAUTH_E2E_SELFTEST value '$TAPAUTH_E2E_SELFTEST' (expected summary|fail-after-record|race-prompts|helper-order)" >&2
+        echo "❌ ERROR: unknown TAPAUTH_E2E_SELFTEST value '$TAPAUTH_E2E_SELFTEST' (expected summary|fail-after-record|race-prompts|helper-order|systemd-skip)" >&2
         exit 2
         ;;
 esac
