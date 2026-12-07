@@ -106,20 +106,19 @@ pub(super) async fn handle_save_config(
     }
     let port = req.udp_port as u16;
 
-    let mut toml_config = shared::config::TapAuthConfig::load();
-    toml_config.udp_port = port;
-    if let Some(enable_ble) = req.enable_ble {
-        toml_config.enable_ble = enable_ble;
-    }
-    if let Some(enable_network) = req.enable_network {
-        toml_config.enable_network = enable_network;
-    }
-    if let Err(e) = toml_config.save() {
-        return err_resp(
-            ipc::AdminStatus::AdminError,
-            format!("Failed to save TOML config: {}", e),
-        );
-    }
+    let (enable_ble, enable_network) = match shared::config::TapAuthConfig::update_file(
+        port,
+        req.enable_ble,
+        req.enable_network,
+    ) {
+        Ok(flags) => flags,
+        Err(e) => {
+            return err_resp(
+                ipc::AdminStatus::AdminError,
+                format!("Failed to save TOML config: {}", e),
+            );
+        }
+    };
 
     let client_config = ClientConfig { hostname };
     if let Err(e) = daemon.config_manager.save_config(&client_config) {
@@ -134,8 +133,8 @@ pub(super) async fn handle_save_config(
     );
     tracing::info!(
         "Transports: BLE={}, LocalNetwork={} — takes effect on next authentication attempt",
-        toml_config.enable_ble,
-        toml_config.enable_network
+        enable_ble,
+        enable_network
     );
 
     empty_success()

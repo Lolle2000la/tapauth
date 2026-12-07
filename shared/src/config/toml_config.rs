@@ -253,15 +253,18 @@ impl TapAuthConfig {
         Self::load_from_path(DEFAULT_CONFIG_PATH)
     }
 
+    fn active_save_path() -> std::path::PathBuf {
+        #[cfg(any(feature = "dev-state-override", test))]
+        if let Ok(state_dir) = std::env::var("TAPAUTH_STATE_DIR") {
+            return std::path::Path::new(&state_dir).join("config.toml");
+        }
+        std::path::PathBuf::from(DEFAULT_CONFIG_PATH)
+    }
+
     /// Save configuration, to `TAPAUTH_STATE_DIR/config.toml` (dev builds only) or
     /// [`DEFAULT_CONFIG_PATH`].
     pub fn save(&self) -> std::io::Result<()> {
-        #[cfg(any(feature = "dev-state-override", test))]
-        if let Ok(state_dir) = std::env::var("TAPAUTH_STATE_DIR") {
-            let config_path = std::path::Path::new(&state_dir).join("config.toml");
-            return self.save_to_path(config_path);
-        }
-        self.save_to_path(DEFAULT_CONFIG_PATH)
+        self.save_to_path(Self::active_save_path())
     }
 
     /// Load configuration from a specific path, using defaults for missing fields.
@@ -337,6 +340,77 @@ impl TapAuthConfig {
         )?;
 
         Ok(())
+    }
+
+    /// Update only GUI-editable network/transport fields in the active config
+    /// file, refusing to overwrite an unparseable file and preserving unknown or
+    /// feature-gated (e.g. TPM) keys.
+    pub fn update_file(
+        udp_port: u16,
+        enable_ble: Option<bool>,
+        enable_network: Option<bool>,
+    ) -> std::io::Result<(bool, bool)> {
+        let path = Self::active_save_path();
+        Self::update_file_at_path(path, udp_port, enable_ble, enable_network)
+    }
+
+    /// Update only `udp_port`, `enable_ble`, and `enable_network` at `path`.
+    ///
+    /// Refuses with an error if an existing file fails to parse as TOML rather
+    /// than overwriting user configuration with defaults, and preserves all
+    /// unknown keys and feature-gated keys (`use_tpm`, `tpm_pcr_policy`, etc.).
+    /// Comments are not preserved because `toml::Table` does not retain them.
+    pub fn update_file_at_path<P: AsRef<Path>>(
+        path: P,
+        udp_port: u16,
+        enable_ble: Option<bool>,
+        enable_network: Option<bool>,
+    ) -> std::io::Result<(bool, bool)> {
+        let path = path.as_ref();
+        let mut table: toml::Table = if path.exists() {
+            let raw = fs::read_to_string(path)?;
+            toml::from_str(&raw)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?
+        } else {
+            let default_str = toml::to_string_pretty(&Self::default())
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+            toml::from_str(&default_str)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?
+        };
+
+        table.insert(
+            "udp_port".to_string(),
+            toml::Value::Integer(i64::from(udp_port)),
+        );
+        if let Some(ble) = enable_ble {
+            table.insert("enable_ble".to_string(), toml::Value::Boolean(ble));
+        }
+        if let Some(network) = enable_network {
+            table.insert("enable_network".to_string(), toml::Value::Boolean(network));
+        }
+
+        let effective_ble = table
+            .get("enable_ble")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let effective_network = table
+            .get("enable_network")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let contents = toml::to_string_pretty(&table)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+
+        crate::config::storage::write_atomic(path, contents.as_bytes(), 0o644, false).map_err(
+            |e| match e {
+                crate::config::ConfigError::Io(io_err) => io_err,
+                other => std::io::Error::new(std::io::ErrorKind::PermissionDenied, other),
+            },
+        )?;
+        Ok((effective_ble, effective_network))
     }
 
     /// Get the operation timeout as a Duration.
@@ -601,5 +675,75 @@ mod tests {
             config.pam_refused_services,
             vec!["sshd".to_string(), "sshd-renamed".to_string()]
         );
+    }
+
+    #[test]
+    fn update_file_preserves_unknown_and_tpm_keys_in_all_builds() {
+        let dir =
+            std::env::temp_dir().join(format!("tapauth-t06-preserve-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        let original = r#"
+pam_operation_timeout_secs = 90
+pam_refused_services = ["sshd", "custom-svc"]
+udp_port = 36692
+enable_network = true
+enable_ble = true
+use_tpm = true
+tpm_pcr_policy = "paranoid"
+unknown_future_key = "keep-me"
+"#;
+        fs::write(&path, original).unwrap();
+
+        TapAuthConfig::update_file_at_path(&path, 41000, Some(false), Some(true)).unwrap();
+        let updated_raw = fs::read_to_string(&path).unwrap();
+        let table: toml::Table = toml::from_str(&updated_raw).unwrap();
+        assert_eq!(
+            table.get("udp_port").and_then(|v| v.as_integer()),
+            Some(41000)
+        );
+        assert_eq!(
+            table.get("enable_ble").and_then(|v| v.as_bool()),
+            Some(false)
+        );
+        assert_eq!(table.get("use_tpm").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(
+            table.get("tpm_pcr_policy").and_then(|v| v.as_str()),
+            Some("paranoid")
+        );
+        assert_eq!(
+            table.get("unknown_future_key").and_then(|v| v.as_str()),
+            Some("keep-me")
+        );
+        assert_eq!(
+            table
+                .get("pam_operation_timeout_secs")
+                .and_then(|v| v.as_integer()),
+            Some(90)
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn update_file_refuses_unparseable_config_without_overwriting() {
+        let dir =
+            std::env::temp_dir().join(format!("tapauth-t06-refuse-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        let broken = "udp_port = [unclosed\n";
+        fs::write(&path, broken).unwrap();
+
+        let res = TapAuthConfig::update_file_at_path(&path, 41000, Some(false), Some(true));
+        assert!(res.is_err(), "unparseable config must be refused");
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            broken,
+            "unparseable config must not be overwritten"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
