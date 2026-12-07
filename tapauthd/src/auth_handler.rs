@@ -284,6 +284,9 @@ pub struct DaemonState {
 
 impl DaemonState {
     pub fn new(udp_socket: tokio::net::UdpSocket) -> Result<Self, AuthHandlerError> {
+        #[cfg(feature = "tpm")]
+        shared::tpm::sweep_tpm_temp_files(&shared::config::get_config_dir());
+
         let config_manager = Arc::new(ClientConfigManager::new());
 
         // Try to load keypair - if it fails due to TPM, enter degraded mode

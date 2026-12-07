@@ -120,14 +120,25 @@ pub fn write_atomic(
     write_atomic_with_hook(path, data, mode, chown_tapauthd, || Ok(()))
 }
 
+/// Filename for the pre-truncate backup snapshot of `config.toml` stored in the `0700` state dir.
+pub const CONFIG_BACKUP_FILENAME: &str = "config.toml.bak";
+
+/// Path to the backup snapshot of `config.toml` inside the `0700` state directory.
+pub(super) fn config_backup_path() -> PathBuf {
+    get_config_dir().join(CONFIG_BACKUP_FILENAME)
+}
+
 /// Write a non-secret configuration file (`0644`, `tapauthd:tapauthd` when invoked
 /// as root).
 ///
-/// Prefers an atomic temp-file + `rename` via [`write_atomic`], and falls back to
-/// an in-place `write + truncate + fsync` on an existing file when creating the
-/// sibling temp file fails with `PermissionDenied` (for example on packaged
-/// `/etc/tapauth/config.toml`, where `/etc/tapauth` is `0755 root:root` and
-/// `config.toml` is `0644 tapauthd:tapauthd`).
+/// Prefers an atomic temp-file + `rename` via [`write_atomic`]. When creating the
+/// sibling temp file fails with `PermissionDenied` on an existing file (for example
+/// on packaged `/etc/tapauth/config.toml`, where `/etc/tapauth` is `0755 root:root`
+/// and `config.toml` is `0644 tapauthd:tapauthd`), the fallback is a **non-atomic**
+/// in-place `write + truncate + fsync`. Before truncating, it snapshots the
+/// previous non-empty contents to [`CONFIG_BACKUP_FILENAME`] inside the `0700`
+/// state directory so [`super::TapAuthConfig::load_from_path`] can recover if the
+/// process is killed mid-write.
 pub fn write_config_file(path: &Path, data: &[u8]) -> Result<(), ConfigError> {
     match write_atomic(path, data, 0o644, true) {
         Ok(()) => Ok(()),
@@ -135,9 +146,21 @@ pub fn write_config_file(path: &Path, data: &[u8]) -> Result<(), ConfigError> {
             if err.kind() == std::io::ErrorKind::PermissionDenied && path.exists() =>
         {
             tracing::debug!(
-                "write_config_file: parent dir is not writable for {:?}; falling back to in-place write",
+                "write_config_file: parent dir is not writable for {:?}; snapshotting backup and falling back to in-place write",
                 path
             );
+            if let Ok(prev) = fs::read(path) {
+                if !prev.is_empty() {
+                    let backup = config_backup_path();
+                    if let Err(backup_err) = write_atomic(&backup, &prev, 0o600, true) {
+                        tracing::warn!(
+                            "Failed to write config backup {:?} before in-place update: {}",
+                            backup,
+                            backup_err
+                        );
+                    }
+                }
+            }
             let mut file = fs::OpenOptions::new()
                 .write(true)
                 .truncate(true)

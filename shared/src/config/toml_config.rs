@@ -268,13 +268,22 @@ impl TapAuthConfig {
         self.save_to_path(Self::active_save_path())
     }
 
-    /// Load configuration from a specific path, using defaults for missing fields.
+    /// Load configuration from a specific path, recovering from the backup snapshot
+    /// when the primary file is empty or corrupt, or using defaults if neither is valid.
     pub fn load_from_path<P: AsRef<Path>>(path: P) -> Self {
         let path = path.as_ref();
+        let backup = if path == Path::new(DEFAULT_CONFIG_PATH) {
+            Some(super::storage::config_backup_path())
+        } else {
+            None
+        };
+        Self::load_from_path_with_backup(path, backup.as_deref())
+    }
 
-        // If file doesn't exist or can't be read, use defaults
+    pub(crate) fn load_from_path_with_backup(path: &Path, backup_path: Option<&Path>) -> Self {
+        // If file doesn't exist or can't be read, use defaults (or backup if primary missing/corrupt)
         let contents = match fs::read_to_string(path) {
-            Ok(c) => c,
+            Ok(c) => Some(c),
             Err(e) => {
                 tracing::debug!(
                     "Could not read config from {:?}: {}. Using defaults.",
@@ -285,40 +294,58 @@ impl TapAuthConfig {
             }
         };
 
-        // Parse TOML, use defaults on parse error
-        match toml::from_str::<TapAuthConfig>(&contents) {
-            Ok(config) => {
-                #[cfg(feature = "tpm")]
-                tracing::info!(
-                    "Loaded config from {:?}: pam_timeout={}s, udp_port={}, enable_network={}, enable_ble={}, use_tpm={}, tpm_pcr_policy={:?}",
-                    path,
-                    config.pam_operation_timeout_secs,
-                    config.udp_port,
-                    config.enable_network,
-                    config.enable_ble,
-                    config.use_tpm,
-                    config.tpm_pcr_policy
-                );
-                #[cfg(not(feature = "tpm"))]
-                tracing::info!(
-                    "Loaded config from {:?}: pam_timeout={}s, udp_port={}, enable_network={}, enable_ble={}",
-                    path,
-                    config.pam_operation_timeout_secs,
-                    config.udp_port,
-                    config.enable_network,
-                    config.enable_ble,
-                );
-                config
-            }
-            Err(e) => {
-                tracing::warn!(
-                    "Failed to parse config from {:?}: {}. Using defaults.",
-                    path,
-                    e
-                );
-                Self::default()
+        if let Some(ref text) = contents {
+            if text.trim().is_empty() {
+                tracing::warn!("Config file {:?} is empty.", path);
+            } else {
+                match toml::from_str::<TapAuthConfig>(text) {
+                    Ok(config) => {
+                        #[cfg(feature = "tpm")]
+                        tracing::info!(
+                            "Loaded config from {:?}: pam_timeout={}s, udp_port={}, enable_network={}, enable_ble={}, use_tpm={}, tpm_pcr_policy={:?}",
+                            path,
+                            config.pam_operation_timeout_secs,
+                            config.udp_port,
+                            config.enable_network,
+                            config.enable_ble,
+                            config.use_tpm,
+                            config.tpm_pcr_policy
+                        );
+                        #[cfg(not(feature = "tpm"))]
+                        tracing::info!(
+                            "Loaded config from {:?}: pam_timeout={}s, udp_port={}, enable_network={}, enable_ble={}",
+                            path,
+                            config.pam_operation_timeout_secs,
+                            config.udp_port,
+                            config.enable_network,
+                            config.enable_ble,
+                        );
+                        return config;
+                    }
+                    Err(e) => {
+                        tracing::warn!("Failed to parse config from {:?}: {}.", path, e);
+                    }
+                }
             }
         }
+
+        if let Some(backup) = backup_path {
+            if let Ok(backup_text) = fs::read_to_string(backup) {
+                if !backup_text.trim().is_empty() {
+                    if let Ok(config) = toml::from_str::<TapAuthConfig>(&backup_text) {
+                        tracing::warn!(
+                            "Recovered config for {:?} from backup snapshot {:?}",
+                            path,
+                            backup
+                        );
+                        return config;
+                    }
+                }
+            }
+        }
+
+        tracing::warn!("Using default configuration for {:?}", path);
+        Self::default()
     }
 
     /// Save configuration to a file
@@ -797,5 +824,48 @@ unknown_future_key = "keep-me"
             parsed.get("enable_network").and_then(|v| v.as_bool()),
             Some(true)
         );
+    }
+
+    #[test]
+    fn empty_or_corrupt_primary_config_recovers_from_backup() {
+        let dir = std::env::temp_dir().join(format!(
+            "tapauth-config-backup-recovery-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let primary = dir.join("config.toml");
+        let backup = dir.join("config.toml.bak");
+        fs::write(
+            &backup,
+            "udp_port = 41234\nenable_ble = false\npam_refused_services = [\"custom-ssh\"]\n",
+        )
+        .unwrap();
+
+        // Empty primary (simulating crash between truncate and write_all) recovers from backup.
+        fs::write(&primary, "").unwrap();
+        let recovered_empty = TapAuthConfig::load_from_path_with_backup(&primary, Some(&backup));
+        assert_eq!(recovered_empty.udp_port, 41234);
+        assert!(!recovered_empty.enable_ble);
+        assert_eq!(
+            recovered_empty.pam_refused_services,
+            vec!["custom-ssh".to_string()]
+        );
+
+        // Corrupt primary also recovers from backup.
+        fs::write(&primary, "udp_port = [broken").unwrap();
+        let recovered_corrupt = TapAuthConfig::load_from_path_with_backup(&primary, Some(&backup));
+        assert_eq!(recovered_corrupt.udp_port, 41234);
+        assert!(!recovered_corrupt.enable_ble);
+
+        // Empty primary with no backup falls back to defaults.
+        let _ = fs::remove_file(&backup);
+        fs::write(&primary, "").unwrap();
+        let defaulted = TapAuthConfig::load_from_path_with_backup(&primary, Some(&backup));
+        assert_eq!(defaulted.udp_port, DEFAULT_UDP_PORT);
+        assert!(defaulted.enable_ble);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
