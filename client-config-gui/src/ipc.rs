@@ -134,7 +134,15 @@ async fn send_admin_request_with_read_timeout(
     let mut stream = timeout(Duration::from_secs(10), daemon_socket())
         .await
         .map_err(|_| GuiIpcError::ConnectionTimeout)?
-        .map_err(|e| GuiIpcError::ConnectionFailed(format!("{}", e)))?;
+        .map_err(|e| {
+            let mut detail = format!("{}", e);
+            if e.kind() == io::ErrorKind::PermissionDenied {
+                detail.push_str(
+                    " (add your user to the 'tapauthd-clients' group with 'sudo usermod -aG tapauthd-clients $USER' and log out/in)",
+                );
+            }
+            GuiIpcError::ConnectionFailed(detail)
+        })?;
 
     let req_bytes = envelope.encode_to_vec();
     timeout(
@@ -177,12 +185,31 @@ pub async fn get_paired_servers() -> Result<Vec<ipc::PairedServerInfo>, GuiIpcEr
     }
 }
 
+/// Redact the one-time optical PSK (`k=`) in a `tapauth://pair` URL for safe `Debug` output.
+pub(crate) fn redact_pairing_url(url: &str) -> String {
+    for prefix in ["?k=", "&k="] {
+        if let Some(pos) = url.find(prefix) {
+            let val_start = pos + prefix.len();
+            let val_end = url[val_start..]
+                .find('&')
+                .map(|rel| val_start + rel)
+                .unwrap_or(url.len());
+            let mut out = String::with_capacity(url.len());
+            out.push_str(&url[..val_start]);
+            out.push_str("<redacted>");
+            out.push_str(&url[val_end..]);
+            return out;
+        }
+    }
+    url.to_string()
+}
+
 /// A pairing session opened by `StartPairing`.
 ///
 /// `session_id` together with `port` identifies the session to the daemon, so
 /// an abandoned pairing attempt can be cancelled instead of holding its UDP
 /// socket and BLE advertisement until the daemon's own timeout.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct PairingSession {
     /// The v2 `tapauth://pair?...` URL to render as a QR code.
     pub url: String,
@@ -192,6 +219,16 @@ pub struct PairingSession {
     pub port: Option<u16>,
     /// The 16-byte session identifier carried by the QR URL's `sid`.
     pub session_id: Vec<u8>,
+}
+
+impl std::fmt::Debug for PairingSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PairingSession")
+            .field("url", &redact_pairing_url(&self.url))
+            .field("port", &self.port)
+            .field("session_id", &self.session_id)
+            .finish()
+    }
 }
 
 /// The wire's `optional uint32 port` on the way in: absent is a BLE-only session.
@@ -541,5 +578,20 @@ mod tests {
             pairing_port(Some(65536)),
             Err(GuiIpcError::UnexpectedResponse)
         ));
+    }
+
+    #[test]
+    fn pairing_session_debug_redacts_psk() {
+        let psk = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let sess = PairingSession {
+            url: format!(
+                "tapauth://pair?v=2&sid=00112233445566778899aabbccddeeff&pk=1111&k={psk}&p=36692"
+            ),
+            port: Some(36692),
+            session_id: vec![0x01, 0x02],
+        };
+        let dbg = format!("{sess:?}");
+        assert!(dbg.contains("k=<redacted>"), "missing redaction: {dbg}");
+        assert!(!dbg.contains(psk), "PSK leaked in Debug output: {dbg}");
     }
 }

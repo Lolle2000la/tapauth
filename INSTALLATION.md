@@ -6,6 +6,11 @@ This guide covers the installation and uninstallation of TapAuth using the inter
 
 You can install tapauth via native package repositories to receive automatic updates verified by your system's package manager.
 
+> **Note:** Distribution packages create the `tapauthd-clients` group via `systemd-sysusers`, but do not add your login user to it automatically. To run `tapauth-config` or unprivileged desktop screen lockers, add your user and log out/in:
+> ```bash
+> sudo usermod -aG tapauthd-clients "$USER"
+> ```
+
 ### 1. Fedora Linux
 Packages are built and tracked using Fedora COPR.
 ```bash
@@ -580,7 +585,7 @@ If you encounter issues:
 ### Socket access policy
 
 The IPC socket `/run/tapauthd/tapauthd.sock` is created as `root:tapauthd-clients` with mode `0660`.
-- The installer creates the group `tapauthd-clients` and automatically adds the installing user to it.
+- `install.sh` creates the group `tapauthd-clients` and automatically adds the invoking user to it; distribution packages create the group only, so package users must run `sudo usermod -aG tapauthd-clients "$USER"` themselves.
 - A logout/login cycle is required for the new group membership to take effect.
 - If you need to grant access to additional users, add them manually:
   ```bash

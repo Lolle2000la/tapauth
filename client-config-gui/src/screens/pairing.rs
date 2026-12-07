@@ -34,7 +34,7 @@ const WINDOW_HEIGHT: f32 = 768.0;
 #[cfg(test)]
 const QR_QUIET_ZONE: u16 = 2;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum PairingState {
     Loading,
     ShowingQRCode { url: String, qr_data: Rc<QrData> },
@@ -42,6 +42,29 @@ pub enum PairingState {
     CompletingPairing,
     Success { device_id: String },
     Error { error: GuiIpcError },
+}
+
+impl std::fmt::Debug for PairingState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PairingState::Loading => f.write_str("Loading"),
+            PairingState::ShowingQRCode { url, .. } => f
+                .debug_struct("ShowingQRCode")
+                .field("url", &crate::ipc::redact_pairing_url(url))
+                .finish_non_exhaustive(),
+            PairingState::VerifyingSAS { sas, port } => f
+                .debug_struct("VerifyingSAS")
+                .field("sas", sas)
+                .field("port", port)
+                .finish(),
+            PairingState::CompletingPairing => f.write_str("CompletingPairing"),
+            PairingState::Success { device_id } => f
+                .debug_struct("Success")
+                .field("device_id", device_id)
+                .finish(),
+            PairingState::Error { error } => f.debug_struct("Error").field("error", error).finish(),
+        }
+    }
 }
 
 impl PairingState {
@@ -949,5 +972,16 @@ mod tests {
 
         let mut screen = screen_in(qr_state("tapauth://pair?v=2"));
         assert!(matches!(screen.close_action(), CloseAction::Cancel(_)));
+    }
+
+    #[test]
+    fn pairing_state_debug_redacts_psk() {
+        let psk = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let state = qr_state(&format!(
+            "tapauth://pair?v=2&sid=00112233445566778899aabbccddeeff&pk=1111&k={psk}"
+        ));
+        let dbg = format!("{state:?}");
+        assert!(dbg.contains("k=<redacted>"), "missing redaction: {dbg}");
+        assert!(!dbg.contains(psk), "PSK leaked in Debug output: {dbg}");
     }
 }
