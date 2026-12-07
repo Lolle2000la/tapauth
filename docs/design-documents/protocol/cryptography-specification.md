@@ -111,6 +111,13 @@ Protocol v2 **removes** all legacy challenge-derived nonce helpers (`derive_nonc
 
 Empty AAD (`&[]`) is forbidden in v2: binding cleartext packet headers into the AEAD tag detects any downgrade or temporal-ID tampering before inner decryption/parsing runs.
 
+### 3.1 Wire-Format Design Decisions (`EncryptedPacket`)
+
+Two wire-level properties of `EncryptedPacket` are intentional and documented here so future protocol revisions do not treat them as oversights:
+
+1. **Direction and `payload_type` live inside the signed inner `WrapperMessage`, not in outer AAD.** `EncryptedPacket` AAD binds only the outer cleartext header (`encryption_algorithm` and `temporal_identifier`), minimizing cleartext metadata on the wire. Relabelling and reflection are still prevented because the inner Ed25519 signature over `wrapper_signing_transcript` (§2.3) binds `version`, `signature_algorithm`, `payload_type`, and `payload` under the sender's identity key, and `auth_request` / `auth_grant` / `auth_denial` / `grant_confirmation` / `auth_cancel` each carry distinct `PayloadType` tags checked by every receiver.
+2. **`EncryptedPacket` omits a cleartext `version` field.** Every v2 `EncryptedPacket` AAD begins with the domain-separated `"tapauth-pkt-v2"` prefix and prost wire decoding already rejects legacy v1 frames. Pairing-level protocol compatibility is tracked out-of-band per paired device (`protocol_version` on both `PairedServer` and Android `PairedDevice`), rather than repeating a version tag in cleartext on every packet.
+
 ## 4. Symmetric Key Lifecycle Summary
 
 * **Ephemeral Pairing Secrets ($`x_C, x_S, \text{PSK}_{\text{QR}}, Z, \text{stage1}, \text{PRK}`$)**: zeroized when the session keys are derived, which is the only point at which they are used. $`Z`$, $`\text{stage1}`$, and $`\text{PRK}`$ (and the extractor's own return buffers) are held in zeroizing buffers and cleared before `derive_pairing_keys_and_sas` returns, and each side takes — and zeroizes on drop — its ephemeral X25519 secret and $`\text{PSK}_{\text{QR}}`$ at the same point (with `conclude()` / `Drop` as backstop), so no later operation can re-derive a second key set.
