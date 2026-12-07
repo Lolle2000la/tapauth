@@ -380,3 +380,4 @@ A rule's failure direction decides which conversations it may select, so choose 
 - No test covers a daemon-side deduplication of two identical requests.
 - The Fedora/Arch shared stack (`system-auth`, `password-auth`) is not verified to reach sshd.
 - No mutation or fuzz gate covers rule ordering.
+- `pam_sm_acct_mgmt`, `pam_sm_open_session`, and `pam_sm_chauthtok` are no-op stubs returning `PAM_SUCCESS`; `pam_tapauth.so` must only be configured in `auth` stacks (`client-pam/src/lib.rs`).

@@ -74,6 +74,13 @@ A custom, unified F-Droid repository delivers the TapAuth Android companion app 
 
 Updates and pre-release testing tracks are delivered automatically through this same repository endpoint. If you wish to receive alpha or beta builds, ensure "Show unstable versions" is toggled on within your F-Droid client app settings.
 
+## Upgrading from Protocol v1 (v0.12.x and earlier)
+
+Protocol v2 is a **clean break** with no runtime fallback to Protocol v1:
+- Both `tapauthd` and the Android app refuse v1 frames and v1 pairings.
+- Persisted pairing records loaded from v0.12.x (or early pre-release v2 builds that did not record `protocol_version`) default to `protocol_version = 1` and cannot be used to authenticate.
+- After upgrading both the desktop package and the Android app, **remove the old pairing and re-pair your device** via `tapauth-config`.
+
 ## Supported Distributions
 
 The installation scripts automatically detect and support the following Linux distributions:
