@@ -1048,8 +1048,23 @@ class TapAuthCryptoTest {
         return if (seen) values else null
     }
 
-    private fun createSession(sessionId: ByteArray, ed25519PrivateKey: ByteArray): PairingSession =
-        PairingSession(sessionId, ed25519PrivateKey, SERVER_DEVICE_NAME)
+    private fun createSession(
+        sessionId: ByteArray,
+        ed25519PrivateKey: ByteArray,
+        pairingPsk: ByteArray = ByteArray(32) { 0x55 },
+    ): PairingSession = PairingSession(sessionId, pairingPsk, ed25519PrivateKey, SERVER_DEVICE_NAME)
+
+    @Test
+    fun testPairingSessionRejectsInvalidOrZeroPairingPsk() {
+        val sid = ByteArray(16) { 0x11 }
+        val key = generateKeypair()[0]
+        assertThrows(TapauthException.Argument::class.java) {
+            PairingSession(sid, ByteArray(31) { 0x55 }, key, SERVER_DEVICE_NAME).close()
+        }
+        assertThrows(TapauthException.Security::class.java) {
+            PairingSession(sid, ByteArray(32), key, SERVER_DEVICE_NAME).close()
+        }
+    }
 
     /**
      * A tag-less `PairingAbort` frame carrying [sessionId], as a peer sends it before any key

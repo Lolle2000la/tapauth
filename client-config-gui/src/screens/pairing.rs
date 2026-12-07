@@ -11,13 +11,12 @@ use std::sync::Arc;
 
 /// Cell size in logical pixels for the pairing QR code.
 ///
-/// The v2 URL is ~200 characters (`sid` + `pk` + port + IPv4 + full-form
-/// IPv6), which yields a 57-module symbol at the medium error-correction level
-/// `QrData::new` picks. At 4 px — the size the shorter v1 URL was tuned for —
-/// that is a ~244 px code whose modules are barely 1 mm across on a 96 DPI
-/// display; 8 px renders (57 + 2 * 2) * 8 = 488 px, still inside the content
-/// area of the default 1024x768 window.
-const QR_CELL_SIZE: f32 = 8.0;
+/// The v2 URL is up to 262 characters (`sid` + `pk` + `k` + port + IPv4 +
+/// full-form IPv6), which yields a 65-module symbol (Version 12-M) at the
+/// medium error-correction level `QrData::new` picks. 6 px renders
+/// `(65 + 2 * 2) * 6 = 414 px`, fitting both the width and height of the
+/// default 1024x768 window without scrolling while keeping modules scannable.
+const QR_CELL_SIZE: f32 = 6.0;
 
 /// Padding of the pairing content container, subtracted from the window width
 /// when checking that the QR code fits (see `view`).
@@ -26,6 +25,10 @@ const CONTENT_PADDING: f32 = 40.0;
 /// Width of `iced::window::Settings::default()`, the window `main` opens.
 #[cfg(test)]
 const WINDOW_WIDTH: f32 = 1024.0;
+
+/// Height of `iced::window::Settings::default()`, the window `main` opens.
+#[cfg(test)]
+const WINDOW_HEIGHT: f32 = 768.0;
 
 /// The two quiet-zone modules the `QRCode` widget draws on each side.
 #[cfg(test)]
@@ -536,14 +539,15 @@ impl PairingScreen {
 mod tests {
     use super::*;
 
-    /// The longest URL the daemon's v2 QR format can produce: 16-byte `sid`
-    /// and 32-byte key in hex, a 5-digit port, a dotted-quad IPv4 and a
-    /// full-form IPv6 address.
+    /// The longest URL the daemon's v2 QR format can produce: 16-byte `sid`,
+    /// 32-byte `pk` and 32-byte optical PSK `k` in hex, a 5-digit port, a
+    /// dotted-quad IPv4 and a full-form IPv6 address.
     fn v2_url() -> String {
         format!(
-            "tapauth://pair?v=2&sid={}&pk={}&p=65535&ip4=255.255.255.255&ip6=2001:0db8:85a3:0000:0000:8a2e:0370:7334",
+            "tapauth://pair?v=2&sid={}&pk={}&k={}&p=65535&ip4=255.255.255.255&ip6=2001:0db8:85a3:0000:0000:8a2e:0370:7334",
             "ab".repeat(16),
             "cd".repeat(32),
+            "ef".repeat(32),
         )
     }
 
@@ -569,15 +573,22 @@ mod tests {
     #[test]
     fn v2_qr_fits_the_window_at_the_configured_cell_size() {
         let url = v2_url();
-        assert_eq!(url.len(), 195, "v2 URL length changed; re-check QR sizing");
+        assert_eq!(url.len(), 262, "v2 URL length changed; re-check QR sizing");
 
         let code = qrcode::QrCode::new(url.as_bytes()).expect("v2 URL must encode");
         let side = (code.width() as u16 + 2 * QR_QUIET_ZONE) as f32 * QR_CELL_SIZE;
         let content_width = WINDOW_WIDTH - 2.0 * CONTENT_PADDING;
+        // Top/bottom container padding (80 px) + heading/URL/button chrome (~208 px).
+        const VERTICAL_CHROME: f32 = 288.0;
 
         assert!(
             side <= content_width,
             "QR renders {side} px wide, past the {content_width} px content area"
+        );
+        assert!(
+            side + VERTICAL_CHROME <= WINDOW_HEIGHT,
+            "QR + chrome renders {} px tall, past the {WINDOW_HEIGHT} px window height",
+            side + VERTICAL_CHROME
         );
         assert!(
             side >= 384.0,

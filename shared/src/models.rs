@@ -24,7 +24,9 @@ pub mod ble {
 
 /// Pairing QR code URL format
 pub mod pairing {
+    use std::fmt;
     use std::net::{Ipv4Addr, Ipv6Addr};
+    use zeroize::Zeroizing;
 
     /// Length of the v2 pairing session id (`sid`): 16 raw bytes, 32 hex chars.
     const SESSION_ID_LEN: usize = 16;
@@ -36,18 +38,23 @@ pub mod pairing {
     /// 32 raw bytes, 64 hex chars.
     const PUBLIC_KEY_HEX_LEN: usize = 64;
 
+    /// Byte and hex-character lengths of the one-time optical pairing PSK (`k`):
+    /// 32 raw bytes, 64 hex chars.
+    const PAIRING_PSK_LEN: usize = 32;
+    const PAIRING_PSK_HEX_LEN: usize = PAIRING_PSK_LEN * 2;
+
     /// Lowest `p` that names a usable UDP endpoint; `p=0` is not one.
     const MIN_PORT: u16 = 1;
 
     /// Longest `tapauth://pair?...` URL [`PairingInfo::parse`] accepts, in bytes.
     ///
     /// The longest legitimate v2 URL — every optional component present, each written
-    /// in its longest form — measures 195 bytes: 15 for the scheme and `?`, 4 for
-    /// `v=2&`, 36 for `sid=<32 hex>`, 68 for `&pk=<64 hex>`, 8 for `&p=65535`, 20 for
-    /// `&ip4=255.255.255.255` and 44 for `&ip6=` plus a full 39-character IPv6 literal.
-    /// 512 therefore leaves room for a full-length IPv6 literal twice over and for
-    /// another optional parameter, while keeping the QR payload at a module density a
-    /// phone camera still reads reliably at pairing distance.
+    /// in its longest form — measures 262 bytes: 15 for the scheme and `?`, 4 for
+    /// `v=2&`, 36 for `sid=<32 hex>`, 68 for `&pk=<64 hex>`, 67 for `&k=<64 hex>`,
+    /// 8 for `&p=65535`, 20 for `&ip4=255.255.255.255` and 44 for `&ip6=` plus a
+    /// full 39-character IPv6 literal. 512 leaves room for a full-length IPv6
+    /// literal and future optional parameters while keeping the QR payload at a
+    /// module density a phone camera still reads reliably at pairing distance.
     ///
     /// It is also the first thing [`PairingInfo::parse`] checks, so no later step ever
     /// works on an unbounded input.
@@ -71,6 +78,8 @@ pub mod pairing {
         InvalidSessionId,
         #[error("invalid public key")]
         InvalidPublicKey,
+        #[error("invalid pairing key")]
+        InvalidPairingPsk,
         #[error("pairing URL is too long")]
         UrlTooLong,
         #[error("missing field: {0}")]
@@ -80,7 +89,7 @@ pub mod pairing {
     /// Generate a v2 pairing URL for QR code:
     ///
     /// ```text
-    /// tapauth://pair?v=2&sid=<32 hex>&pk=<x25519 64 hex>[&p=<port>][&ip4=<ipv4>][&ip6=<ipv6>]
+    /// tapauth://pair?v=2&sid=<32 hex>&pk=<x25519 64 hex>&k=<psk 64 hex>[&p=<port>][&ip4=<ipv4>][&ip6=<ipv6>]
     /// ```
     ///
     /// `p`/`ip4`/`ip6` are omitted for a BLE-only pairing session
@@ -89,6 +98,8 @@ pub mod pairing {
     /// # Errors
     ///
     /// [`PairingInfoError::InvalidPublicKey`] when `client_x25519_public_key_hex` is not
+    /// exactly 64 hex characters or is the all-zero key,
+    /// [`PairingInfoError::InvalidPairingPsk`] when `pairing_psk_hex` is not
     /// exactly 64 hex characters or is the all-zero key, and
     /// [`PairingInfoError::InvalidPort`] for `port == 0`. Every URL this function does
     /// emit is one [`PairingInfo::parse`] accepts: the generator refuses rather than
@@ -96,11 +107,13 @@ pub mod pairing {
     pub fn generate_pairing_url_v2(
         session_id: &[u8; 16],
         client_x25519_public_key_hex: &str,
+        pairing_psk_hex: &str,
         port: Option<u16>,
         ipv4: Option<Ipv4Addr>,
         ipv6: Option<Ipv6Addr>,
     ) -> Result<String, PairingInfoError> {
         validate_public_key(client_x25519_public_key_hex)?;
+        let _ = parse_pairing_psk(pairing_psk_hex)?;
         if port == Some(0) {
             return Err(PairingInfoError::InvalidPort);
         }
@@ -108,48 +121,52 @@ pub mod pairing {
         Ok(build_pairing_url(
             session_id,
             client_x25519_public_key_hex,
+            pairing_psk_hex,
             port,
             ipv4,
             ipv6,
         ))
     }
 
-    /// Generate a v2 pairing URL from the ephemeral public key's raw bytes.
+    /// Generate a v2 pairing URL from the ephemeral public key and optical PSK bytes.
     ///
-    /// The infallible companion of [`generate_pairing_url_v2`], for the caller that
-    /// holds the key as bytes rather than as hex: `hex::encode` of 32 bytes is always
-    /// 64 hex characters, so the string form's only refusal (a malformed `pk`) cannot
-    /// arise and there is no error to carry. `Some(0)` is not a UDP endpoint, so it is
-    /// written as no `p` at all — the same shape a BLE-only session has.
+    /// The companion of [`generate_pairing_url_v2`] for callers holding raw 32-byte
+    /// slices. `Some(0)` is not a UDP endpoint, so it is written as no `p` at all —
+    /// the same shape a BLE-only session has.
     pub fn generate_pairing_url_v2_for_key(
         session_id: &[u8; 16],
         client_x25519_public_key: &[u8; 32],
+        pairing_psk: &[u8; 32],
         port: Option<u16>,
         ipv4: Option<Ipv4Addr>,
         ipv6: Option<Ipv6Addr>,
     ) -> String {
+        let psk_hex = zeroize::Zeroizing::new(hex::encode(pairing_psk));
         build_pairing_url(
             session_id,
             &hex::encode(client_x25519_public_key),
+            &psk_hex,
             port.filter(|port| *port >= MIN_PORT),
             ipv4,
             ipv6,
         )
     }
 
-    /// The one place a pairing URL is assembled, from an already-validated `pk` and an
-    /// already-validated port.
+    /// The one place a pairing URL is assembled, from an already-validated `pk`,
+    /// an already-validated `k`, and an already-validated port.
     fn build_pairing_url(
         session_id: &[u8; 16],
         public_key_hex: &str,
+        pairing_psk_hex: &str,
         port: Option<u16>,
         ipv4: Option<Ipv4Addr>,
         ipv6: Option<Ipv6Addr>,
     ) -> String {
         let mut url = format!(
-            "tapauth://pair?v=2&sid={}&pk={}",
+            "tapauth://pair?v=2&sid={}&pk={}&k={}",
             hex::encode(session_id),
-            percent_encode(public_key_hex)
+            percent_encode(public_key_hex),
+            percent_encode(pairing_psk_hex)
         );
 
         if let Some(port) = port {
@@ -168,17 +185,33 @@ pub mod pairing {
     }
 
     /// A parsed v2 pairing URL.
-    #[derive(Debug, Clone)]
+    #[derive(Clone, PartialEq, Eq)]
     pub struct PairingInfo {
         /// Protocol pairing version; always 2 (every other version is rejected).
         pub version: u32,
         /// v2 session id (`sid`), 16 raw bytes.
         pub session_id: [u8; 16],
         pub public_key_hex: String,
+        /// Optical 256-bit one-time pairing PSK (`k`), 32 raw bytes.
+        pub pairing_psk: Zeroizing<[u8; PAIRING_PSK_LEN]>,
         /// UDP pairing port; `None` for a BLE-only pairing session.
         pub port: Option<u16>,
         pub ipv4: Option<Ipv4Addr>,
         pub ipv6: Option<Ipv6Addr>,
+    }
+
+    impl fmt::Debug for PairingInfo {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("PairingInfo")
+                .field("version", &self.version)
+                .field("session_id", &hex::encode(self.session_id))
+                .field("public_key_hex", &self.public_key_hex)
+                .field("pairing_psk", &"<redacted>")
+                .field("port", &self.port)
+                .field("ipv4", &self.ipv4)
+                .field("ipv6", &self.ipv6)
+                .finish()
+        }
     }
 
     impl PairingInfo {
@@ -213,6 +246,7 @@ pub mod pairing {
             let mut version: Option<String> = None;
             let mut session_id: Option<String> = None;
             let mut public_key_hex: Option<String> = None;
+            let mut pairing_psk_hex: Option<String> = None;
             let mut port: Option<String> = None;
             let mut ipv4: Option<String> = None;
             let mut ipv6: Option<String> = None;
@@ -241,6 +275,7 @@ pub mod pairing {
                     "v" => Some(&mut version),
                     "sid" => Some(&mut session_id),
                     "pk" => Some(&mut public_key_hex),
+                    "k" => Some(&mut pairing_psk_hex),
                     "p" => Some(&mut port),
                     "ip4" => Some(&mut ipv4),
                     "ip6" => Some(&mut ipv6),
@@ -268,6 +303,10 @@ pub mod pairing {
                 public_key_hex.ok_or(PairingInfoError::MissingField("public key"))?;
             validate_public_key(&public_key_hex)?;
 
+            let raw_pairing_psk =
+                pairing_psk_hex.ok_or(PairingInfoError::MissingField("pairing key"))?;
+            let pairing_psk = parse_pairing_psk(&raw_pairing_psk)?;
+
             let port = match port.as_deref() {
                 Some(value) => Some(parse_port(value)?),
                 None => None,
@@ -287,6 +326,7 @@ pub mod pairing {
                 version,
                 session_id,
                 public_key_hex,
+                pairing_psk,
                 port,
                 ipv4,
                 ipv6,
@@ -296,12 +336,8 @@ pub mod pairing {
 
     /// Validate a `pk` value: exactly 64 hex characters, and not the all-zero key.
     ///
-    /// The all-zero key is refused on both sides of the wire. A real Client publishes a
-    /// random 32-byte X25519 key, so it never appears in an honest QR, while the phone
-    /// reads an all-zero `pk` as the "skip the QR comparison" sentinel — accepting one
-    /// from a scanned sticker would let that sticker turn the check off. Rust is the
-    /// source of truth here: it rejects, and `PairingUrl.parse` in `Models.kt` rejects
-    /// the same value, pinned by `shared/testdata/pairing_url_vectors.json`.
+    /// Both parsers refuse the all-zero key (pinned by `shared/testdata/pairing_url_vectors.json`)
+    /// because an honest Client always publishes a random non-zero 32-byte X25519 key.
     fn validate_public_key(value: &str) -> Result<(), PairingInfoError> {
         if value.len() != PUBLIC_KEY_HEX_LEN || !value.bytes().all(|byte| byte.is_ascii_hexdigit())
         {
@@ -311,6 +347,21 @@ pub mod pairing {
             return Err(PairingInfoError::InvalidPublicKey);
         }
         Ok(())
+    }
+
+    /// Validate and decode a `k` value: exactly 64 hex characters, and not all-zero.
+    fn parse_pairing_psk(
+        value: &str,
+    ) -> Result<Zeroizing<[u8; PAIRING_PSK_LEN]>, PairingInfoError> {
+        if value.len() != PAIRING_PSK_HEX_LEN
+            || !value.bytes().all(|byte| byte.is_ascii_hexdigit())
+            || value.bytes().all(|byte| byte == b'0')
+        {
+            return Err(PairingInfoError::InvalidPairingPsk);
+        }
+        let mut psk = Zeroizing::new([0u8; PAIRING_PSK_LEN]);
+        hex::decode_to_slice(value, &mut *psk).map_err(|_| PairingInfoError::InvalidPairingPsk)?;
+        Ok(psk)
     }
 
     /// Decode a 32-hex-character v2 session id into its 16 raw bytes.
@@ -508,11 +559,16 @@ mod tests {
         // Unknown parameters should be silently ignored
         let url = "tapauth://pair?v=2&sid=00000000000000000000000000000000\
                    &pk=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\
+                   &k=111122223333444455556666777788889999aaaabbbbccccddddeeeeffff0000\
                    &p=12345&extra=ignored&random=stuff";
         let info = pairing::PairingInfo::parse(url).unwrap();
         assert_eq!(
             info.public_key_hex,
             "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        );
+        assert_eq!(
+            hex::encode(*info.pairing_psk),
+            "111122223333444455556666777788889999aaaabbbbccccddddeeeeffff0000"
         );
         assert_eq!(info.port, Some(12345));
     }
@@ -521,6 +577,7 @@ mod tests {
     fn test_pairing_url_malformed_ipv4() {
         let url = "tapauth://pair?v=2&sid=00000000000000000000000000000000\
                    &pk=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\
+                   &k=111122223333444455556666777788889999aaaabbbbccccddddeeeeffff0000\
                    &p=12345&ip4=not_an_ip";
         match pairing::PairingInfo::parse(url) {
             Err(pairing::PairingInfoError::InvalidIpv4) => {}
@@ -532,6 +589,7 @@ mod tests {
     fn test_pairing_url_malformed_ipv6() {
         let url = "tapauth://pair?v=2&sid=00000000000000000000000000000000\
                    &pk=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\
+                   &k=111122223333444455556666777788889999aaaabbbbccccddddeeeeffff0000\
                    &p=12345&ip6=not_an_ip";
         match pairing::PairingInfo::parse(url) {
             Err(pairing::PairingInfoError::InvalidIpv6) => {}
@@ -551,17 +609,19 @@ mod tests {
             0x0E, 0xFF,
         ];
         let public_key = "0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0";
+        let pairing_psk = "111122223333444455556666777788889999aaaabbbbccccddddeeeeffff0000";
         let ipv4 = Ipv4Addr::new(192, 168, 1, 100);
         let ipv6 = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1);
 
         let url = pairing::generate_pairing_url_v2(
             &session_id,
             public_key,
+            pairing_psk,
             Some(40000),
             Some(ipv4),
             Some(ipv6),
         )
-        .expect("a 64-hex key and a real port generate a URL");
+        .expect("a 64-hex key, psk and a real port generate a URL");
 
         assert!(
             url.starts_with("tapauth://pair?v=2&sid=000102030405060708090a0b0c0d0eff&pk="),
@@ -573,9 +633,11 @@ mod tests {
         assert_eq!(parsed.version, 2);
         assert_eq!(parsed.session_id, session_id);
         assert_eq!(parsed.public_key_hex, public_key);
+        assert_eq!(hex::encode(*parsed.pairing_psk), pairing_psk);
         assert_eq!(parsed.port, Some(40000));
         assert_eq!(parsed.ipv4, Some(ipv4));
         assert_eq!(parsed.ipv6, Some(ipv6));
+        assert!(!format!("{:?}", parsed).contains(pairing_psk));
     }
 
     /// A BLE-only v2 QR code has no `p`/`ip4`/`ip6`.
@@ -587,16 +649,18 @@ mod tests {
         let url = pairing::generate_pairing_url_v2(
             &session_id,
             "cafebabecafebabecafebabecafebabecafebabecafebabecafebabecafebabe",
+            "111122223333444455556666777788889999aaaabbbbccccddddeeeeffff0000",
             None,
             None,
             None,
         )
-        .expect("a 64-hex key with no endpoint generates a URL");
+        .expect("a 64-hex key and psk with no endpoint generates a URL");
 
         assert_eq!(
             url,
             "tapauth://pair?v=2&sid=abababababababababababababababab\
-             &pk=cafebabecafebabecafebabecafebabecafebabecafebabecafebabecafebabe"
+             &pk=cafebabecafebabecafebabecafebabecafebabecafebabecafebabecafebabe\
+             &k=111122223333444455556666777788889999aaaabbbbccccddddeeeeffff0000"
         );
 
         let parsed = pairing::PairingInfo::parse(&url).unwrap();
@@ -716,9 +780,10 @@ mod tests {
         assert_eq!(ble::MAX_GATT_PAYLOAD_BYTES + 5, 517);
     }
 
-    /// A canonical `sid` and `pk`, 32 and 64 lower-case hex characters.
+    /// A canonical `sid`, `pk`, and `k`, 32 and 64 lower-case hex characters.
     const SID: &str = "00112233445566778899aabbccddeeff";
     const PK: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const PSK: &str = "111122223333444455556666777788889999aaaabbbbccccddddeeeeffff0000";
 
     #[derive(serde::Deserialize)]
     struct PairingUrlVectors {
@@ -732,6 +797,7 @@ mod tests {
         accept: bool,
         sid: Option<String>,
         pk: Option<String>,
+        k: Option<String>,
         port: Option<u16>,
         ip4: Option<String>,
         ip6: Option<String>,
@@ -754,7 +820,7 @@ mod tests {
     /// bumping this number and `PairingUrlTest`'s together.
     #[test]
     fn test_pairing_url_vectors_are_honoured() {
-        const EXPECTED_CASES: usize = 49;
+        const EXPECTED_CASES: usize = 55;
 
         let vectors: PairingUrlVectors =
             serde_json::from_str(include_str!("../testdata/pairing_url_vectors.json"))
@@ -797,6 +863,12 @@ mod tests {
                 "vector '{}' pk",
                 case.name
             );
+            assert_eq!(
+                Some(hex::encode(*info.pairing_psk)),
+                case.k,
+                "vector '{}' k",
+                case.name
+            );
             assert_eq!(info.port, case.port, "vector '{}' port", case.name);
             assert_eq!(
                 info.ipv4.map(|ip| ip.to_string()),
@@ -826,29 +898,45 @@ mod tests {
         fn test_pairing_url_round_trip_is_lossless(
             session_id in proptest::arbitrary::any::<[u8; 16]>(),
             pk_bytes in proptest::arbitrary::any::<[u8; 32]>(),
+            psk_bytes in proptest::arbitrary::any::<[u8; 32]>(),
             port in proptest::arbitrary::any::<Option<u16>>(),
             ipv4 in proptest::arbitrary::any::<Option<[u8; 4]>>(),
             ipv6 in proptest::arbitrary::any::<Option<[u8; 16]>>(),
         ) {
-            // The all-zero `pk` and port 0 are the two values `generate_pairing_url_v2`
-            // refuses on purpose, and no real Client produces either.
+            // All-zero `pk`, all-zero `k`, and port 0 are refused on purpose,
+            // and no real Client produces any of them.
             proptest::prop_assume!(pk_bytes.iter().any(|byte| *byte != 0));
+            proptest::prop_assume!(psk_bytes.iter().any(|byte| *byte != 0));
             proptest::prop_assume!(port != Some(0));
 
             let ipv4 = ipv4.map(std::net::Ipv4Addr::from);
             let ipv6 = ipv6.map(std::net::Ipv6Addr::from);
             let public_key_hex = hex::encode(pk_bytes);
+            let pairing_psk_hex = hex::encode(psk_bytes);
 
-            let url =
-                pairing::generate_pairing_url_v2(&session_id, &public_key_hex, port, ipv4, ipv6)
-                    .expect("a 64-hex key, a real port and both addresses generate a URL");
+            let url = pairing::generate_pairing_url_v2(
+                &session_id,
+                &public_key_hex,
+                &pairing_psk_hex,
+                port,
+                ipv4,
+                ipv6,
+            )
+            .expect("a 64-hex key, psk, real port and addresses generate a URL");
             proptest::prop_assert!(url.len() <= pairing::MAX_PAIRING_URL_LEN);
 
             // The byte-taking form is what the QR path uses, so it must produce the same
-            // URL for the same key.
+            // URL for the same key and PSK.
             proptest::prop_assert_eq!(
                 url.clone(),
-                pairing::generate_pairing_url_v2_for_key(&session_id, &pk_bytes, port, ipv4, ipv6)
+                pairing::generate_pairing_url_v2_for_key(
+                    &session_id,
+                    &pk_bytes,
+                    &psk_bytes,
+                    port,
+                    ipv4,
+                    ipv6,
+                )
             );
 
             let parsed = match pairing::PairingInfo::parse(&url) {
@@ -863,6 +951,7 @@ mod tests {
             proptest::prop_assert_eq!(parsed.version, 2);
             proptest::prop_assert_eq!(parsed.session_id, session_id);
             proptest::prop_assert_eq!(parsed.public_key_hex, public_key_hex);
+            proptest::prop_assert_eq!(*parsed.pairing_psk, psk_bytes);
             proptest::prop_assert_eq!(parsed.port, port);
             proptest::prop_assert_eq!(parsed.ipv4, ipv4);
             proptest::prop_assert_eq!(parsed.ipv6, ipv6);
@@ -875,7 +964,7 @@ mod tests {
     /// refused, or 513 accepted), which the QR side would then disagree with.
     #[test]
     fn test_pairing_url_enforces_max_length() {
-        let base = format!("tapauth://pair?v=2&sid={SID}&pk={PK}&note=");
+        let base = format!("tapauth://pair?v=2&sid={SID}&pk={PK}&k={PSK}&note=");
         assert_eq!(pairing::MAX_PAIRING_URL_LEN, 512);
 
         let at_cap = format!(
@@ -914,7 +1003,7 @@ mod tests {
             "+80",
             "٤٢",
         ] {
-            let url = format!("tapauth://pair?v=2&sid={SID}&pk={PK}&p={value}");
+            let url = format!("tapauth://pair?v=2&sid={SID}&pk={PK}&k={PSK}&p={value}");
             match pairing::PairingInfo::parse(&url) {
                 Err(pairing::PairingInfoError::InvalidPort) => {}
                 other => panic!("expected InvalidPort for p={value:?}, got {:?}", other),
@@ -922,7 +1011,7 @@ mod tests {
         }
 
         for (value, expected) in [("1", 1u16), ("65535", 65535)] {
-            let url = format!("tapauth://pair?v=2&sid={SID}&pk={PK}&p={value}");
+            let url = format!("tapauth://pair?v=2&sid={SID}&pk={PK}&k={PSK}&p={value}");
             assert_eq!(
                 pairing::PairingInfo::parse(&url).unwrap().port,
                 Some(expected)
@@ -940,11 +1029,12 @@ mod tests {
         let encoded_pk = format!("%30{}", &PK[1..]);
         let url = format!(
             "tapauth://pair?%76=2&sid=%30%30112233445566778899aabbccddeeff\
-             &pk={encoded_pk}&no%74e=ignored&ip6=fe80%3A%3A1"
+             &pk={encoded_pk}&k={PSK}&no%74e=ignored&ip6=fe80%3A%3A1"
         );
         let info = pairing::PairingInfo::parse(&url).unwrap();
         assert_eq!(hex::encode(info.session_id), SID);
         assert_eq!(info.public_key_hex, PK);
+        assert_eq!(hex::encode(*info.pairing_psk), PSK);
         assert_eq!(info.ipv6, Some("fe80::1".parse().unwrap()));
         assert_eq!(info.port, None);
     }
@@ -958,7 +1048,7 @@ mod tests {
     #[test]
     fn test_pairing_url_rejects_malformed_percent_escape() {
         for bad in ["%", "%2", "%zz", "%2G", "%FF", "%ff", "%C3%A9"] {
-            let url = format!("tapauth://pair?v=2&sid={SID}&pk={PK}&ip6=fe80{bad}");
+            let url = format!("tapauth://pair?v=2&sid={SID}&pk={PK}&k={PSK}&ip6=fe80{bad}");
             match pairing::PairingInfo::parse(&url) {
                 Err(pairing::PairingInfoError::InvalidQuery) => {}
                 other => panic!("expected InvalidQuery for escape {bad:?}, got {:?}", other),
@@ -966,7 +1056,7 @@ mod tests {
         }
 
         // A malformed escape in a key the parser does not know is still malformed.
-        let url = format!("tapauth://pair?v=2&sid={SID}&pk={PK}&x=%zz");
+        let url = format!("tapauth://pair?v=2&sid={SID}&pk={PK}&k={PSK}&x=%zz");
         match pairing::PairingInfo::parse(&url) {
             Err(pairing::PairingInfoError::InvalidQuery) => {}
             other => panic!(
@@ -976,13 +1066,13 @@ mod tests {
         }
     }
 
-    /// `generate_pairing_url_v2` refuses the keys and ports its own parser refuses.
+    /// `generate_pairing_url_v2` refuses the keys, PSKs, and ports its own parser refuses.
     ///
-    /// The defect this catches: a generator that emits a URL (`pk=abc`, `pk=` with 64
+    /// The defect this catches: a generator that emits a URL (`pk=abc`, `k=` with 64
     /// zeros, `p=0`) the parser then rejects, which is exactly the "generate(x) is not
     /// parseable" class of bug this grammar exists to prevent.
     #[test]
-    fn test_generate_pairing_url_refuses_invalid_public_key() {
+    fn test_generate_pairing_url_refuses_invalid_public_key_or_psk() {
         let session_id = [0x5Au8; 16];
         let short = "ab".repeat(31);
         let long = "ab".repeat(33);
@@ -997,13 +1087,17 @@ mod tests {
             non_hex.as_str(),
             all_zero.as_str(),
         ] {
-            match pairing::generate_pairing_url_v2(&session_id, bad, None, None, None) {
+            match pairing::generate_pairing_url_v2(&session_id, bad, PSK, None, None, None) {
                 Err(pairing::PairingInfoError::InvalidPublicKey) => {}
                 other => panic!("expected InvalidPublicKey for pk {bad:?}, got {:?}", other),
             }
+            match pairing::generate_pairing_url_v2(&session_id, PK, bad, None, None, None) {
+                Err(pairing::PairingInfoError::InvalidPairingPsk) => {}
+                other => panic!("expected InvalidPairingPsk for k {bad:?}, got {:?}", other),
+            }
         }
 
-        match pairing::generate_pairing_url_v2(&session_id, PK, Some(0), None, None) {
+        match pairing::generate_pairing_url_v2(&session_id, PK, PSK, Some(0), None, None) {
             Err(pairing::PairingInfoError::InvalidPort) => {}
             other => panic!("expected InvalidPort for p=0, got {:?}", other),
         }
@@ -1018,12 +1112,14 @@ mod tests {
     #[test]
     fn test_pairing_url_accepts_uppercase_hex() {
         let upper_pk = PK.to_uppercase();
+        let upper_psk = PSK.to_uppercase();
         let url = format!(
-            "tapauth://pair?v=2&sid={}&pk={upper_pk}",
+            "tapauth://pair?v=2&sid={}&pk={upper_pk}&k={upper_psk}",
             SID.to_uppercase()
         );
         let info = pairing::PairingInfo::parse(&url).unwrap();
         assert_eq!(hex::encode(info.session_id), SID);
         assert_eq!(info.public_key_hex, upper_pk);
+        assert_eq!(hex::encode(*info.pairing_psk), PSK);
     }
 }

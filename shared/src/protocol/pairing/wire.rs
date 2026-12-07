@@ -70,8 +70,10 @@ pub struct StartedPairing {
     pub session_id: [u8; PAIRING_SESSION_ID_LEN],
     /// Ephemeral X25519 public key `X_C` — the `pk` committed in the QR code.
     pub client_x25519_public_key: [u8; 32],
+    /// One-time optical 256-bit pairing PSK `k` — carried only in the QR code, never on the wire.
+    pub pairing_psk: zeroize::Zeroizing<[u8; 32]>,
     /// 10-byte identifier to advertise in `ServiceData(SERVICE_UUID)` while pairing.
     pub pairing_adv_id: [u8; 10],
-    /// `tapauth://pair?v=2&sid=...&pk=...&p=...` QR code URL.
+    /// `tapauth://pair?v=2&sid=...&pk=...&k=...` QR code URL.
     pub qr_url: String,
 }

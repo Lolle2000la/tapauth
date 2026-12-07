@@ -16,8 +16,10 @@ private const val SAVED_DEVICE_LIST = "devices"
 
 private const val SAVED_SETTINGS = "settings"
 
-/** Elements of a saved [AppScreen.Pairing]: tag, version, session id, key, port, IPv4, IPv6. */
-private const val SAVED_PAIRING_FIELDS = 7
+/**
+ * Elements of a saved [AppScreen.Pairing]: tag, version, session id, key, psk, port, IPv4, IPv6.
+ */
+private const val SAVED_PAIRING_FIELDS = 8
 
 /**
  * Saves the current screen across a configuration change, so a rotation keeps the user where they
@@ -44,6 +46,7 @@ internal object AppScreenSaver :
                         screen.url.version.toString(),
                         screen.url.sessionId,
                         screen.url.publicKey,
+                        screen.url.pairingPsk,
                         screen.url.port?.toString().orEmpty(),
                         screen.url.ipv4.orEmpty(),
                         screen.url.ipv6.orEmpty(),
@@ -70,9 +73,10 @@ private fun restorePairingScreen(saved: List<String>): AppScreen? {
             version = version,
             sessionId = saved[2],
             publicKey = saved[3],
-            port = saved[4].toIntOrNull(),
-            ipv4 = saved[5].ifEmpty { null },
-            ipv6 = saved[6].ifEmpty { null },
+            pairingPsk = saved[4],
+            port = saved[5].toIntOrNull(),
+            ipv4 = saved[6].ifEmpty { null },
+            ipv6 = saved[7].ifEmpty { null },
         ),
     )
 }

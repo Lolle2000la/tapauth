@@ -126,33 +126,40 @@ pub struct PairingSessionKeys {
     pub sas: String,
 }
 
-/// Derive `K_c2s`, `K_s2c` and the SAS from the X25519 shared secret and the
-/// transcript hash:
+/// Derive `K_c2s`, `K_s2c` and the SAS from the X25519 shared secret `Z`,
+/// the optical 256-bit QR pre-shared key `PSK_QR`, and the transcript hash `H`:
 ///
-/// 1. reject an all-zero shared secret (constant-time compare) with
-///    [`CryptoError::InvalidKeyLength`];
-/// 2. `HKDF-Extract(salt = H, IKM = Z)` and expand the three `info` strings.
+/// 1. reject an all-zero `shared_secret` or all-zero `pairing_psk`
+///    (constant-time compare) with [`CryptoError::InvalidKeyLength`];
+/// 2. `stage1 = HKDF-Extract(salt = PSK_QR, IKM = Z)`;
+/// 3. `PRK = HKDF-Extract(salt = stage1, IKM = H)`;
+/// 4. expand the three `info` strings from `PRK`.
 ///
-/// The extracted PRK and both expanded directional keys live in [`Zeroizing`]
-/// buffers, so every copy this function owns is cleared on return
-/// (cryptography-specification.md §4). The extract/expand pair is byte-for-byte
-/// the same as `Hkdf::new` + `expand`: `from_prk` is exactly the HMAC key
-/// `Hkdf::extract` hands back.
+/// The intermediate `stage1`, `PRK`, and both expanded directional keys live in
+/// [`Zeroizing`] buffers so every copy this function owns is cleared on return
+/// (cryptography-specification.md §4).
 pub fn derive_pairing_keys_and_sas(
     shared_secret: &[u8; 32],
+    pairing_psk: &[u8; 32],
     transcript_hash: &[u8; 32],
 ) -> Result<PairingSessionKeys, CryptoError> {
     // Constant-time: never branch on the secret's bytes.
-    let is_zero: bool = shared_secret.ct_eq(&[0u8; 32]).into();
-    if is_zero {
+    let secret_is_zero: bool = shared_secret.ct_eq(&[0u8; 32]).into();
+    let psk_is_zero: bool = pairing_psk.ct_eq(&[0u8; 32]).into();
+    if secret_is_zero || psk_is_zero {
         return Err(CryptoError::InvalidKeyLength);
     }
 
-    let (mut extracted_prk, _) = Hkdf::<Sha256>::extract(Some(transcript_hash), shared_secret);
+    let (mut raw_stage1, _) = Hkdf::<Sha256>::extract(Some(pairing_psk), shared_secret);
+    let mut stage1 = Zeroizing::new([0u8; 32]);
+    stage1.copy_from_slice(raw_stage1.as_slice());
+    // The library's own return buffer is not zeroized on drop; clear it here so
+    // no copy outlives the derivation.
+    raw_stage1.as_mut_slice().zeroize();
+
+    let (mut extracted_prk, _) = Hkdf::<Sha256>::extract(Some(&*stage1), transcript_hash);
     let mut prk = Zeroizing::new([0u8; 32]);
     prk.copy_from_slice(extracted_prk.as_slice());
-    // The library's own return buffer is not zeroized on drop; clear it here so
-    // no copy of the PRK outlives the derivation.
     extracted_prk.as_mut_slice().zeroize();
 
     let hk = Hkdf::<Sha256>::from_prk(&*prk).map_err(|_| CryptoError::KeyDerivationFailed)?;
@@ -468,21 +475,35 @@ mod tests {
     /// shared secret.
     #[test]
     fn test_zero_shared_secret_rejected() {
+        let pairing_psk = [0x99u8; 32];
         let transcript_hash = [0x33u8; 32];
         assert!(matches!(
-            derive_pairing_keys_and_sas(&[0u8; 32], &transcript_hash),
+            derive_pairing_keys_and_sas(&[0u8; 32], &pairing_psk, &transcript_hash),
             Err(CryptoError::InvalidKeyLength)
         ));
     }
 
-    /// The two directional keys must differ and be derived from both the secret
-    /// and the transcript hash; the SAS must be hyphenated 3+3 digits.
+    /// An all-zero optical QR PSK must also be rejected.
+    #[test]
+    fn test_zero_pairing_psk_rejected() {
+        let shared_secret = [0x42u8; 32];
+        let transcript_hash = [0x33u8; 32];
+        assert!(matches!(
+            derive_pairing_keys_and_sas(&shared_secret, &[0u8; 32], &transcript_hash),
+            Err(CryptoError::InvalidKeyLength)
+        ));
+    }
+
+    /// The two directional keys must differ and be derived from both the secret,
+    /// the optical PSK, and the transcript hash; the SAS must be hyphenated 3+3 digits.
     #[test]
     fn test_pairing_keys_and_sas() {
         let shared_secret = [0x42u8; 32];
+        let pairing_psk = [0x99u8; 32];
         let transcript_hash = [0x77u8; 32];
 
-        let keys = derive_pairing_keys_and_sas(&shared_secret, &transcript_hash).unwrap();
+        let keys =
+            derive_pairing_keys_and_sas(&shared_secret, &pairing_psk, &transcript_hash).unwrap();
         assert_ne!(*keys.k_c2s, *keys.k_s2c, "directional keys must differ");
         assert_ne!(*keys.k_c2s, [0u8; 32]);
         assert_ne!(*keys.k_s2c, [0u8; 32]);
@@ -508,10 +529,75 @@ mod tests {
         }
 
         // Deterministic for identical inputs.
-        let again = derive_pairing_keys_and_sas(&shared_secret, &transcript_hash).unwrap();
+        let again =
+            derive_pairing_keys_and_sas(&shared_secret, &pairing_psk, &transcript_hash).unwrap();
         assert_eq!(*keys.k_c2s, *again.k_c2s);
         assert_eq!(*keys.k_s2c, *again.k_s2c);
         assert_eq!(keys.sas, again.sas);
+    }
+
+    /// Flipping 1 bit in `pairing_psk` (with identical X25519 secret and
+    /// transcript hash) must change the keys and the SAS.
+    #[test]
+    fn test_pairing_keys_depend_on_pairing_psk() {
+        let shared_secret = [0x42u8; 32];
+        let transcript_hash = [0x77u8; 32];
+        let psk_a = [0x99u8; 32];
+        let mut psk_b = psk_a;
+        psk_b[0] ^= 0x01;
+
+        let first = derive_pairing_keys_and_sas(&shared_secret, &psk_a, &transcript_hash).unwrap();
+        let second = derive_pairing_keys_and_sas(&shared_secret, &psk_b, &transcript_hash).unwrap();
+
+        assert_ne!(*first.k_c2s, *second.k_c2s);
+        assert_ne!(*first.k_s2c, *second.k_s2c);
+
+        let mut saw_different_sas = false;
+        for byte in 0x01u8..=0xFF {
+            let mut candidate = psk_a;
+            candidate[0] ^= byte;
+            if derive_pairing_keys_and_sas(&shared_secret, &candidate, &transcript_hash)
+                .unwrap()
+                .sas
+                != first.sas
+            {
+                saw_different_sas = true;
+                break;
+            }
+        }
+        assert!(saw_different_sas, "the SAS must depend on pairing_psk");
+    }
+
+    /// Flipping 1 bit in `shared_secret` (with identical `pairing_psk` and
+    /// transcript hash) must change the keys and the SAS.
+    #[test]
+    fn test_pairing_keys_depend_on_shared_secret() {
+        let psk = [0x99u8; 32];
+        let transcript_hash = [0x77u8; 32];
+        let secret_a = [0x42u8; 32];
+        let mut secret_b = secret_a;
+        secret_b[0] ^= 0x01;
+
+        let first = derive_pairing_keys_and_sas(&secret_a, &psk, &transcript_hash).unwrap();
+        let second = derive_pairing_keys_and_sas(&secret_b, &psk, &transcript_hash).unwrap();
+
+        assert_ne!(*first.k_c2s, *second.k_c2s);
+        assert_ne!(*first.k_s2c, *second.k_s2c);
+
+        let mut saw_different_sas = false;
+        for byte in 0x01u8..=0xFF {
+            let mut candidate = secret_a;
+            candidate[0] ^= byte;
+            if derive_pairing_keys_and_sas(&candidate, &psk, &transcript_hash)
+                .unwrap()
+                .sas
+                != first.sas
+            {
+                saw_different_sas = true;
+                break;
+            }
+        }
+        assert!(saw_different_sas, "the SAS must depend on shared_secret");
     }
 
     /// A different transcript hash (i.e. any transcript tampering) must change
@@ -519,8 +605,11 @@ mod tests {
     #[test]
     fn test_pairing_keys_depend_on_transcript_hash() {
         let shared_secret = [0x42u8; 32];
-        let first = derive_pairing_keys_and_sas(&shared_secret, &[0x77u8; 32]).unwrap();
-        let second = derive_pairing_keys_and_sas(&shared_secret, &[0x78u8; 32]).unwrap();
+        let pairing_psk = [0x99u8; 32];
+        let first =
+            derive_pairing_keys_and_sas(&shared_secret, &pairing_psk, &[0x77u8; 32]).unwrap();
+        let second =
+            derive_pairing_keys_and_sas(&shared_secret, &pairing_psk, &[0x78u8; 32]).unwrap();
 
         assert_ne!(*first.k_c2s, *second.k_c2s);
         assert_ne!(*first.k_s2c, *second.k_s2c);
@@ -529,14 +618,14 @@ mod tests {
         // collide by chance (1 in 10^6). Assert the property instead: some
         // transcript whose hash differs also yields a different SAS.
         let base_hash = transcript_hash_for_fill(0x11);
-        let base_sas = derive_pairing_keys_and_sas(&shared_secret, &base_hash)
+        let base_sas = derive_pairing_keys_and_sas(&shared_secret, &pairing_psk, &base_hash)
             .unwrap()
             .sas;
         let mut saw_different_sas = false;
         for fill in 0x12u8..=0xFF {
             let hash = transcript_hash_for_fill(fill);
             assert_ne!(base_hash, hash, "fixture transcripts must differ");
-            if derive_pairing_keys_and_sas(&shared_secret, &hash)
+            if derive_pairing_keys_and_sas(&shared_secret, &pairing_psk, &hash)
                 .unwrap()
                 .sas
                 != base_sas
@@ -548,22 +637,25 @@ mod tests {
         assert!(saw_different_sas, "the SAS must track the transcript hash");
     }
 
-    /// The derivation must be *exactly* RFC 5869 HKDF-SHA256 salted with `H`, so
-    /// this test recomputes the PRK and both expansions with `hmac` directly and
-    /// compares byte for byte.
-    /// The defect this catches: any change to the key schedule — a different
-    /// salt/IKM order, a different `info` string, or an extract step replaced by
-    /// `from_prk` on something that is not the extracted PRK — which would
-    /// silently break interoperability with an already-paired peer.
+    /// The derivation must be *exactly* two-stage RFC 5869 HKDF-SHA256
+    /// (`stage1 = Extract(PSK_QR, Z)`, `PRK = Extract(stage1, H)`), so
+    /// this test recomputes both stages and all three expansions with `hmac`
+    /// directly and compares byte for byte.
     #[test]
     fn test_pairing_keys_match_rfc5869_by_hand() {
         let z = [0x5Au8; 32];
+        let pairing_psk = [0xA5u8; 32];
         let transcript_hash = [0xC3u8; 32];
 
-        // PRK = HMAC-SHA256(key = salt = H, msg = IKM = Z)
-        let mut extract = HmacSha256::new_from_slice(&transcript_hash).unwrap();
-        extract.update(&z);
-        let prk = extract.finalize().into_bytes();
+        // stage1 = HMAC-SHA256(key = salt = PSK_QR, msg = IKM = Z)
+        let mut extract1 = HmacSha256::new_from_slice(&pairing_psk).unwrap();
+        extract1.update(&z);
+        let stage1 = extract1.finalize().into_bytes();
+
+        // PRK = HMAC-SHA256(key = salt = stage1, msg = IKM = H)
+        let mut extract2 = HmacSha256::new_from_slice(&stage1).unwrap();
+        extract2.update(&transcript_hash);
+        let prk = extract2.finalize().into_bytes();
 
         // K(i) = HMAC-SHA256(PRK, K(i-1) || info || i), for output <= 32 bytes
         // only one block is needed.
@@ -578,7 +670,7 @@ mod tests {
         let k_s2c = expand(HKDF_INFO_S2C);
         let sas_bytes = expand(HKDF_INFO_SAS);
 
-        let derived = derive_pairing_keys_and_sas(&z, &transcript_hash).unwrap();
+        let derived = derive_pairing_keys_and_sas(&z, &pairing_psk, &transcript_hash).unwrap();
         assert_eq!(*derived.k_c2s, *k_c2s.as_slice(), "K_c2s must be RFC 5869");
         assert_eq!(*derived.k_s2c, *k_s2c.as_slice(), "K_s2c must be RFC 5869");
 

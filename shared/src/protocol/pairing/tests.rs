@@ -49,6 +49,7 @@ fn seeded_desktop(session_id: [u8; PAIRING_SESSION_ID_LEN]) -> ClientPairingStat
     ClientPairingState::build_with_material(
         session_id,
         X25519KeyPair::from_secret_bytes([0x11; 32]),
+        [0x55; 32],
         desktop_identity(),
         "thinkpad",
         PairingEndpoint {
@@ -67,6 +68,7 @@ fn seeded_phone(session_id: [u8; PAIRING_SESSION_ID_LEN]) -> ServerPairingSessio
     ServerPairingSession::build_with_material(
         session_id,
         X25519KeyPair::from_secret_bytes([0x22; 32]),
+        [0x55; 32],
         phone_identity(),
         "pixel",
     )
@@ -81,8 +83,13 @@ fn exchange() -> (
     [u8; 32],
 ) {
     let (mut desktop, started) = start_desktop();
-    let mut phone =
-        ServerPairingSession::new(started.session_id, phone_identity(), "pixel").unwrap();
+    let mut phone = ServerPairingSession::new(
+        started.session_id,
+        *started.pairing_psk,
+        phone_identity(),
+        "pixel",
+    )
+    .unwrap();
     let init = phone.create_init().unwrap();
     let response = desktop.handle_init(&init).unwrap().clone();
     (desktop, phone, response, started.client_x25519_public_key)
@@ -148,8 +155,13 @@ fn end_to_end_pairing_matches_sas_and_provisions_csk() {
     assert!(started.qr_url.contains("p=36692"));
     assert!(started.qr_url.contains("ip4=192.168.1.10"));
 
-    let mut phone =
-        ServerPairingSession::new(started.session_id, phone_identity(), "pixel").unwrap();
+    let mut phone = ServerPairingSession::new(
+        started.session_id,
+        *started.pairing_psk,
+        phone_identity(),
+        "pixel",
+    )
+    .unwrap();
     assert_eq!(phone.session_id(), &started.session_id);
 
     let init = phone.create_init().unwrap();
@@ -274,6 +286,7 @@ fn completion_proof_is_signed_by_ed_s_not_ed_c() {
     let mut foreign_desktop = seeded_desktop(foreign_session_id);
     let mut foreign_phone = ServerPairingSession::new(
         foreign_session_id,
+        [0x55u8; 32],
         Ed25519KeyPair::from_signing_key_bytes(&[0xC3; 32]).unwrap(),
         "pixel",
     )
@@ -592,8 +605,13 @@ fn init_advertising_no_algorithms_is_refused() {
 #[test]
 fn response_selecting_unadvertised_algorithm_is_rejected() {
     let (mut desktop, started) = start_desktop();
-    let mut phone =
-        ServerPairingSession::new(started.session_id, phone_identity(), "pixel").unwrap();
+    let mut phone = ServerPairingSession::new(
+        started.session_id,
+        *started.pairing_psk,
+        phone_identity(),
+        "pixel",
+    )
+    .unwrap();
     // The phone only advertises AES-256-GCM, so it can never accept the
     // reserved tag 2 (or any other id it did not list).
     phone
@@ -696,7 +714,8 @@ fn abort_reason_must_match_the_tag() {
 #[test]
 fn tagless_abort_before_keys_is_unauthenticated() {
     let (desktop, _started) = start_desktop();
-    let phone = ServerPairingSession::new([0x07; 16], phone_identity(), "pixel").unwrap();
+    let phone =
+        ServerPairingSession::new([0x07; 16], [0x55u8; 32], phone_identity(), "pixel").unwrap();
 
     let untagged = PairingAbort {
         reason: PairingAbortReason::SessionExpired as i32,
@@ -1037,13 +1056,19 @@ fn pair_with_pins(
     let (mut desktop, started) = ClientPairingState::build_with_material(
         session_id,
         X25519KeyPair::from_secret_bytes([0x11; 32]),
+        [0x55; 32],
         desktop_identity(),
         "thinkpad",
         PairingEndpoint::default(),
         pinned,
     );
-    let mut phone = ServerPairingSession::new(started.session_id, phone_identity(), "pixel")
-        .expect("phone session");
+    let mut phone = ServerPairingSession::new(
+        started.session_id,
+        *started.pairing_psk,
+        phone_identity(),
+        "pixel",
+    )
+    .expect("phone session");
     phone
         .set_advertised(advertised_symmetric, advertised_hash)
         .unwrap();
@@ -1158,6 +1183,7 @@ fn pinned_symmetric_algorithm_absent_from_the_peer_is_refused() {
     let (mut desktop, _started) = ClientPairingState::build_with_material(
         session_id,
         X25519KeyPair::from_secret_bytes([0x11; 32]),
+        [0x55; 32],
         desktop_identity(),
         "thinkpad",
         PairingEndpoint::default(),
@@ -1338,8 +1364,13 @@ fn concluded_sessions_report_the_conclusion_not_the_missing_keys() {
 #[test]
 fn post_conclude_rejects_every_protocol_entry_point() {
     let (mut desktop, started) = start_desktop();
-    let mut phone =
-        ServerPairingSession::new(started.session_id, phone_identity(), "pixel").unwrap();
+    let mut phone = ServerPairingSession::new(
+        started.session_id,
+        *started.pairing_psk,
+        phone_identity(),
+        "pixel",
+    )
+    .unwrap();
     let init = phone.create_init().unwrap();
     let response = desktop.handle_init(&init).unwrap().clone();
     phone
@@ -1588,7 +1619,7 @@ fn a_second_verify_response_is_rejected() {
     // A phone that never sent its `PairingInit` has no transcript to verify
     // against, so it refuses the response instead of inventing one.
     let mut uninitialised =
-        ServerPairingSession::new(session_id, phone_identity(), "pixel").unwrap();
+        ServerPairingSession::new(session_id, [0x55u8; 32], phone_identity(), "pixel").unwrap();
     assert!(matches!(
         uninitialised
             .verify_response(&response, &qr_pk)
@@ -1637,8 +1668,13 @@ fn the_ephemeral_keypair_is_taken_on_derivation_and_on_conclude() {
         desktop.ephemeral_keypair_present(),
         "x_C exists before the handshake"
     );
-    let mut phone =
-        ServerPairingSession::new(started.session_id, phone_identity(), "pixel").unwrap();
+    let mut phone = ServerPairingSession::new(
+        started.session_id,
+        *started.pairing_psk,
+        phone_identity(),
+        "pixel",
+    )
+    .unwrap();
     assert!(
         phone.ephemeral_keypair_present(),
         "x_S exists before the handshake"
@@ -1674,9 +1710,13 @@ fn the_ephemeral_keypair_is_taken_on_derivation_and_on_conclude() {
     unused_desktop.conclude();
     assert!(!unused_desktop.ephemeral_keypair_present());
 
-    let mut unused_phone =
-        ServerPairingSession::new([0x33u8; PAIRING_SESSION_ID_LEN], phone_identity(), "pixel")
-            .unwrap();
+    let mut unused_phone = ServerPairingSession::new(
+        [0x33u8; PAIRING_SESSION_ID_LEN],
+        [0x55u8; 32],
+        phone_identity(),
+        "pixel",
+    )
+    .unwrap();
     assert!(unused_phone.ephemeral_keypair_present());
     unused_phone.conclude();
     assert!(!unused_phone.ephemeral_keypair_present());
@@ -1687,9 +1727,13 @@ fn the_ephemeral_keypair_is_taken_on_derivation_and_on_conclude() {
 #[test]
 fn handle_init_is_idempotent_for_identical_inits() {
     let mut desktop = seeded_desktop([0x5Au8; PAIRING_SESSION_ID_LEN]);
-    let mut phone =
-        ServerPairingSession::new([0x5Au8; PAIRING_SESSION_ID_LEN], phone_identity(), "pixel")
-            .unwrap();
+    let mut phone = ServerPairingSession::new(
+        [0x5Au8; PAIRING_SESSION_ID_LEN],
+        [0x55u8; 32],
+        phone_identity(),
+        "pixel",
+    )
+    .unwrap();
     let init = phone.create_init().unwrap();
 
     let first = desktop.handle_init(&init).unwrap().clone();
@@ -1740,8 +1784,13 @@ fn device_names_are_truncated_on_a_char_boundary() {
     .unwrap();
     assert_eq!(desktop.client_device_name().unwrap().len(), 63);
 
-    let mut phone =
-        ServerPairingSession::new(started.session_id, phone_identity(), &long_name).unwrap();
+    let mut phone = ServerPairingSession::new(
+        started.session_id,
+        *started.pairing_psk,
+        phone_identity(),
+        &long_name,
+    )
+    .unwrap();
     assert_eq!(phone.server_device_name().unwrap().len(), 63);
     let init = phone.create_init().unwrap();
     assert_eq!(init.server_device_name.len(), 63);
@@ -1787,8 +1836,13 @@ fn full_pairing_round_trips_every_frame_through_the_wire_codec() {
     }
 
     let (mut desktop, started) = start_desktop();
-    let mut phone =
-        ServerPairingSession::new(started.session_id, phone_identity(), "pixel").unwrap();
+    let mut phone = ServerPairingSession::new(
+        started.session_id,
+        *started.pairing_psk,
+        phone_identity(),
+        "pixel",
+    )
+    .unwrap();
 
     // 1. Phone → desktop: PairingInit.
     let init_bytes = wire(
@@ -1928,8 +1982,13 @@ fn full_pairing_round_trips_every_frame_through_the_wire_codec() {
 #[test]
 fn a_pairing_init_with_an_over_long_device_name_is_refused() {
     let (mut desktop, started) = start_desktop();
-    let mut phone =
-        ServerPairingSession::new(started.session_id, phone_identity(), "pixel").unwrap();
+    let mut phone = ServerPairingSession::new(
+        started.session_id,
+        *started.pairing_psk,
+        phone_identity(),
+        "pixel",
+    )
+    .unwrap();
     let mut init = phone.create_init().unwrap();
 
     // 65 bytes: one byte past the budget.
@@ -1966,8 +2025,13 @@ fn a_pairing_init_with_an_over_long_device_name_is_refused() {
     // The boundary: exactly 64 bytes still pairs, and both sides agree on the SAS.
     let at_the_limit = "x".repeat(PAIRING_DEVICE_NAME_MAX_BYTES);
     let (mut desktop, started) = start_desktop();
-    let mut phone =
-        ServerPairingSession::new(started.session_id, phone_identity(), &at_the_limit).unwrap();
+    let mut phone = ServerPairingSession::new(
+        started.session_id,
+        *started.pairing_psk,
+        phone_identity(),
+        &at_the_limit,
+    )
+    .unwrap();
     let init = phone.create_init().unwrap();
     assert_eq!(init.server_device_name.len(), PAIRING_DEVICE_NAME_MAX_BYTES);
     let response = desktop.handle_init(&init).unwrap().clone();
@@ -2005,4 +2069,46 @@ fn a_pairing_response_with_an_over_long_client_device_name_is_refused() {
     // not consume the one response a phone may verify.
     phone.verify_response(&response, &qr_pk).unwrap();
     assert_eq!(desktop.sas(), phone.sas());
+}
+
+/// A mismatched optical QR PSK (`k`) diverges the derived session keys and SAS
+/// even when the X25519 exchange and transcript match, causing provisioning
+/// decryption (`process_confirm_client`) to fail.
+#[test]
+fn mismatched_pairing_psk_diverges_sas_and_rejects_provisioning() {
+    let (mut desktop, started) = start_desktop();
+    let mut wrong_psk = *started.pairing_psk;
+    wrong_psk[0] ^= 0x01;
+
+    let mut phone =
+        ServerPairingSession::new(started.session_id, wrong_psk, phone_identity(), "pixel")
+            .unwrap();
+    let init = phone.create_init().unwrap();
+    let response = desktop.handle_init(&init).unwrap().clone();
+    phone
+        .verify_response(&response, &started.client_x25519_public_key)
+        .unwrap();
+
+    // Even in the 1-in-10^6 chance of a 6-digit SAS collision, K_c2s differs so
+    // provisioning decryption must fail.
+    let confirm = desktop
+        .create_confirm_client(&[0x42; 32], "luca", "thinkpad")
+        .unwrap();
+    assert!(matches!(
+        phone.process_confirm_client(&confirm),
+        Err(ProtocolError::Crypto(CryptoError::DecryptionFailed))
+    ));
+}
+
+/// An all-zero optical QR PSK must be rejected at `ServerPairingSession::new`.
+#[test]
+fn all_zero_pairing_psk_is_rejected() {
+    let err = match ServerPairingSession::new([0x11; 16], [0u8; 32], phone_identity(), "pixel") {
+        Ok(_) => panic!("all-zero pairing_psk must be refused"),
+        Err(err) => err,
+    };
+    assert!(matches!(
+        err,
+        ProtocolError::Crypto(CryptoError::InvalidKeyLength)
+    ));
 }
