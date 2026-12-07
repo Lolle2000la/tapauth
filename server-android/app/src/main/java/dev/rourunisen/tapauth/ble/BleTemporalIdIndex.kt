@@ -18,8 +18,8 @@ import java.util.concurrent.atomic.AtomicLong
  * the previous code re-read every device from disk and re-derived every identifier for each
  * incoming packet, and could not see a device paired mid-window at all.
  *
- * Each identifier is derived for the current and the previous window, so a request sent just before
- * a rollover still resolves. Window derivation and HMAC input are identical to
+ * Each identifier is derived for `{W - 1, W, W + 1}` windows (±60 s clock-skew tolerance), so a
+ * request sent near a rollover still resolves. Window derivation and HMAC input are identical to
  * [dev.rourunisen.tapauth.service.TemporalIdCache]: `unix_seconds / 60`, hashed with the algorithm
  * the pairing negotiated.
  */

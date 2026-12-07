@@ -565,8 +565,8 @@ pub(crate) fn time_window_now() -> Result<i64, TapauthError> {
     })
 }
 
-/// Check a received temporal identifier (`10` or `16` bytes) against the current and
-/// previous window for `hash_algorithm_id`.
+/// Check a received temporal identifier (`10` or `16` bytes) against the `{W - 1, W, W + 1}`
+/// window tolerance for `hash_algorithm_id`.
 pub(crate) fn verify_temporal_identifier(
     temporal_identifier: &[u8],
     csk: &[u8; CSK_LEN],

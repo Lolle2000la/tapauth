@@ -1054,6 +1054,9 @@ impl AuthSession {
                         let _ = udp_handle.await;
                     }
                     if let Some(ble) = ble_transport {
+                        if let Ok(cancel_packet) = self.create_cancel_packet() {
+                            let _ = ble.send_cancel(&cancel_packet).await;
+                        }
                         let _ = ble.finalize().await;
                     }
                     if self.transports.network {
@@ -1209,17 +1212,14 @@ impl AuthSession {
         ble_transport: &Option<Arc<B>>,
         udp_transport: &Arc<U>,
     ) {
-        let cancel_packet =
-            if (teardown.cancel_udp && self.transports.network) || teardown.cancel_ble {
-                self.create_cancel_packet().ok()
-            } else {
-                None
-            };
-
         if let Some(ble) = ble_transport {
             if teardown.cancel_ble || teardown.finalize_ble {
                 let ble = ble.clone();
-                let cancel = cancel_packet.clone();
+                let cancel = if teardown.cancel_ble {
+                    self.create_cancel_packet().ok()
+                } else {
+                    None
+                };
                 tokio::spawn(async move {
                     if teardown.cancel_ble {
                         if let Some(ref pkt) = cancel {
@@ -1233,8 +1233,8 @@ impl AuthSession {
             }
         }
         if teardown.cancel_udp && self.transports.network {
-            if let Some(ref pkt) = cancel_packet {
-                let _ = udp_transport.send_cancel(pkt).await;
+            if let Ok(pkt) = self.create_cancel_packet() {
+                let _ = udp_transport.send_cancel(&pkt).await;
             }
         }
     }
@@ -1270,8 +1270,13 @@ impl AuthSession {
         ble_abort.abort();
         udp_abort.abort();
 
-        // Disconnect BLE clients before answering
+        // Send a one-shot AuthenticationCancel on BLE before disconnecting so
+        // a subscribed phone dismisses the prompt immediately instead of waiting
+        // out the 5 s disconnect grace.
         if let Some(ble) = ble_transport {
+            if let Ok(cancel_packet) = self.create_cancel_packet() {
+                let _ = ble.send_cancel(&cancel_packet).await;
+            }
             let _ = ble.finalize().await;
         }
 
@@ -3395,5 +3400,73 @@ pub(crate) mod tests {
             .expect("cancel_tx must be registered regardless of ble feature");
         tx.send(()).unwrap();
         assert!(cancel_rx.try_recv().is_ok());
+    }
+
+    #[cfg(feature = "ble")]
+    #[tokio::test]
+    async fn local_cancel_sends_ble_cancel_before_finalizing() {
+        struct RecordingCancelTransport {
+            events: Mutex<Vec<&'static str>>,
+        }
+        impl Transport for RecordingCancelTransport {
+            async fn send_request(
+                &self,
+                _packet: &EncryptedPacket,
+            ) -> Result<(), AuthHandlerError> {
+                Ok(())
+            }
+            async fn receive_response(
+                &self,
+                _timeout: Duration,
+                _csk_meta: &CskMetadata,
+            ) -> Result<ReceiveResult, AuthHandlerError> {
+                Ok(ReceiveResult::Timeout)
+            }
+            async fn send_confirmation(
+                &self,
+                _packet: &EncryptedPacket,
+                _csk_meta: &CskMetadata,
+            ) -> Result<(), AuthHandlerError> {
+                Ok(())
+            }
+            async fn send_cancel(&self, _packet: &EncryptedPacket) -> Result<(), AuthHandlerError> {
+                self.events.lock().await.push("send_cancel");
+                Ok(())
+            }
+            async fn finalize(&self) -> Result<(), AuthHandlerError> {
+                self.events.lock().await.push("finalize");
+                Ok(())
+            }
+        }
+
+        let (phone_a, _phone_b, _key_a, _key_b) = two_phones();
+        let mut paired = HashMap::new();
+        paired.insert("phone-a".to_string(), phone_a);
+        let state = Arc::new(test_state(paired.clone()).await);
+        let mut session = AuthSession::new(state, "bob".to_string(), caller(), true).unwrap();
+        session.authorize(&paired);
+        session.transports = EnabledTransports::new(false, true);
+
+        let ble = Arc::new(RecordingCancelTransport {
+            events: Mutex::new(Vec::new()),
+        });
+        let udp = Arc::new(RecordingCancelTransport {
+            events: Mutex::new(Vec::new()),
+        });
+        let ble_task = tokio::spawn(async {});
+        let udp_task = tokio::spawn(async {});
+
+        let res = session
+            .handle_cancellation(
+                ble_task.abort_handle(),
+                udp_task.abort_handle(),
+                &Some(ble.clone()),
+                &udp,
+            )
+            .await;
+
+        assert!(matches!(res, Err(AuthHandlerError::Denied)));
+        assert_eq!(*ble.events.lock().await, vec!["send_cancel", "finalize"]);
+        assert!(udp.events.lock().await.is_empty());
     }
 }

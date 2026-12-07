@@ -128,7 +128,7 @@ internal constructor(
     /**
      * Check if the given temporal identifier is valid.
      *
-     * Uses in-memory O(1) cache lookup across precomputed current and previous time windows for all
+     * Uses in-memory O(1) cache lookup across precomputed `{W - 1, W, W + 1}` time windows for all
      * paired devices, providing instantaneous verification without disk I/O or JNI overhead.
      *
      * @param temporalId The 16-byte temporal identifier from the packet

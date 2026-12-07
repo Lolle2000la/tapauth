@@ -223,4 +223,16 @@ class KeypairRepositoryTest {
         assertEquals(0, generatedCount)
         assertNotNull(prefs.getString("public_key", null))
     }
+
+    @Test
+    fun serverKeypairToStringRedactsPrivateKey() {
+        val secretBytes = ByteArray(32) { (0xA0 + it).toByte() }
+        val keypair = ServerKeypair(privateKey = secretBytes, publicKey = ByteArray(32) { 0x01 })
+        val rendered = keypair.toString()
+
+        assertEquals(true, rendered.contains("<redacted>"))
+        assertEquals(true, rendered.contains("publicKeySize=32"))
+        val hexPrefix = secretBytes.take(4).joinToString("") { "%02x".format(it) }
+        assertEquals(false, rendered.contains(hexPrefix))
+    }
 }

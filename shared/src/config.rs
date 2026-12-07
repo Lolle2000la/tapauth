@@ -510,9 +510,23 @@ impl ClientConfigManager {
         Ok(())
     }
 
-    /// Add a paired server
-    pub fn add_paired_server(&self, id: String, server: PairedServer) -> Result<(), ConfigError> {
+    /// Add a paired server, preserving and merging any existing `allowed_users`
+    /// when re-pairing the same server identity for another Linux account.
+    pub fn add_paired_server(
+        &self,
+        id: String,
+        mut server: PairedServer,
+    ) -> Result<(), ConfigError> {
         let mut servers = self.load_paired_servers()?;
+        if let Some(existing) = servers.get(&id) {
+            let mut merged = existing.allowed_users.clone();
+            for user in &server.allowed_users {
+                if !merged.contains(user) {
+                    merged.push(user.clone());
+                }
+            }
+            server.allowed_users = merged;
+        }
         servers.insert(id, server);
         self.save_paired_servers(&servers)?;
         Ok(())
@@ -1263,5 +1277,36 @@ mod tests {
             ),
             "a 0644 key file must be refused by read_secure_file"
         );
+    }
+
+    #[test]
+    fn re_pairing_a_server_for_a_second_user_preserves_existing_allowed_users() {
+        let scratch = ScratchStateDir::new("re-pair-merge-users");
+        let manager = scratch.manager();
+
+        let make_server = |name: &str, users: &[&str]| PairedServer {
+            name: name.to_string(),
+            public_key: "aa".repeat(32),
+            allowed_users: users.iter().map(|u| (*u).to_string()).collect(),
+            paired_at: chrono::Utc::now(),
+            signature_algorithm: SignatureAlgorithm::Ed25519,
+            protocol_version: crate::protocol::messages::PROTOCOL_VERSION_V2,
+        };
+
+        let id = "aa".repeat(32);
+        manager
+            .add_paired_server(id.clone(), make_server("Phone", &["alice"]))
+            .unwrap();
+        manager
+            .add_paired_server(id.clone(), make_server("Phone Renamed", &["bob"]))
+            .unwrap();
+        manager
+            .add_paired_server(id.clone(), make_server("Phone Renamed", &["alice"]))
+            .unwrap();
+
+        let servers = manager.load_paired_servers().unwrap();
+        let entry = servers.get(&id).unwrap();
+        assert_eq!(entry.name, "Phone Renamed");
+        assert_eq!(entry.allowed_users, vec!["alice", "bob"]);
     }
 }
