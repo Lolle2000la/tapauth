@@ -292,9 +292,18 @@ finish_suite() {
     echo ""
     print_phase_summary
     echo ""
+    if [ -n "${DAEMON_LOG:-}" ] && [ -f "$DAEMON_LOG" ] && grep -q "panicked at" "$DAEMON_LOG"; then
+        echo "❌ E2E SUITE FAILED: tapauthd panicked during the run:"
+        grep -n -C 2 "panicked at" "$DAEMON_LOG" || true
+        exit 1
+    fi
     if ! phase_summary_verdict; then
         echo "❌ E2E SUITE INCOMPLETE: ${SUMMARY_FAILED} phase(s) FAILED and ${SUMMARY_NOT_RUN} phase(s) never reported an outcome."
         echo "   A phase with no recorded outcome is a registry/phase mismatch in this script, not a pass."
+        exit 1
+    fi
+    if [ "${E2E_DAEMON_MODE:-}" = "systemd" ] && [ "$SUMMARY_SKIPPED" -ne 0 ]; then
+        echo "❌ E2E SUITE INCOMPLETE: systemd mode requires 0 skipped phases, got ${SUMMARY_SKIPPED}."
         exit 1
     fi
     if [ "$SUMMARY_SKIPPED" -ne 0 ]; then
