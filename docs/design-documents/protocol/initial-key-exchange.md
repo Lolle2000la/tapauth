@@ -38,7 +38,7 @@ sequenceDiagram
     par UDP + BLE Transport Race
         Server->>Client: UDP PairingInit (retransmit 500ms)
     and
-        Note over Server: After 250ms head-start if BLE enabled, hardware ScanFilter matches adv ID
+        Note over Server: After 250ms head-start if udpAvailable, hardware ScanFilter matches adv ID
         Server->>Client: BLE GATT connect -> PairingInit
     end
 
@@ -65,7 +65,7 @@ sequenceDiagram
     Server->>Client: PairingConfirmServer (same cached bytes, during the 1.25s linger)
     Note over Server: conclude() — the only terminal transition — Drop is the backstop
 
-    Note over Client,Server: Discard X_C/X_S priv keys, PSK_QR, stage1, PRK, K_c2s, K_s2c on conclude(), never on the proof itself.
+    Note over Client,Server: Discard X_C/X_S priv keys, PSK_QR, stage1, PRK at derivation; discard K_c2s, K_s2c, H on conclude().
 ```
 
 ***
@@ -74,7 +74,7 @@ sequenceDiagram
 
 ### Step 1: Client Presents QR Code & Starts Dual-Transport Listeners
 
-When the user triggers pairing (`StartPairing` IPC):
+When the user triggers pairing (`StartPairing` IPC — classified `AdminOpClass::Read` so socket, firewall, and BLE setup never hold `mutation_lock`, acquiring `mutation_lock` only transiently on a fresh install to generate the persistent `Ed_C` keypair; at most one pairing session may be active at a time, bounded by `SESSION_DEADLINE = 120s`, `FIREWALL_SETUP_TIMEOUT = 10s`, `BLE_SETUP_TIMEOUT = 10s`, `TEARDOWN_BUDGET = 2s` per step, `CANCEL_TEARDOWN_TIMEOUT = 5s`, and `SESSION_REPLY_TIMEOUT = 135s`; production builds abort `StartPairing` if opening the firewall port fails or times out, while `dev-firewall-bypass` continues without a rule):
 
 1. The Client generates a cryptographically random 16-byte `session_id` (`sid`), a random non-zero 32-byte one-time optical pairing PSK (`k`, $`\text{PSK}_{\text{QR}}`$), and an ephemeral X25519 keypair $`(x_C, X_C)`$. (The Client's long-term `CSK` is generated upon first completion if none exists yet.)
 2. **UDP Listener** (if `enable_network` is true):
@@ -107,7 +107,7 @@ Upon scanning the QR code, the Server (Android):
    * `server_x25519_public_key` ($`X_S`$)
    * `server_ed25519_public_key` ($`Ed_S`$, the phone's long-term signing key)
    * `server_device_name` (the phone's display name, and part of the transcript: **required and non-blank** — a name that is empty, whitespace-only, or made only of zero-width/format code points is refused with `PairingAbort(PROTOCOL_ERROR)` rather than stored, see the pre-validation in Step 3 — and at most 64 UTF-8 bytes, which the Server enforces by cutting its own name on a character boundary before sending)
-   * `supported_symmetric_algorithms`, `supported_hash_algorithms`, `supported_signature_algorithms` — the algorithms this build implements, taken from `SUPPORTED_*` in `shared/src/protocol/pairing/negotiation.rs` in list order (preferred first). Today that is one element each — `[AES_256_GCM]`, `[SHA256]`, `[ED25519]` — because v2 ships one active primitive per slot; a later release appends the new id (next free tag, never `2`) first in that slice and keeps the baseline, so a Client that implements only the baseline still finds a match. The protocol version is not negotiated: only v2 is accepted (see [`authentication-flow.md`](authentication-flow.md) §2.6).
+   * `supported_symmetric_algorithms`, `supported_hash_algorithms`, `supported_signature_algorithms` — the algorithms this build implements, taken from `SUPPORTED_*` in `shared/src/protocol/pairing/negotiation.rs` in list order (preferred first). Today that is one element each — `[AES_256_GCM]`, `[SHA256]`, `[ED25519]` — because v2 ships one active primitive per slot; a later release appends the new id (next free tag, never `2` on `SymmetricAlgorithm`/`HashAlgorithm`) first in that slice and keeps the baseline, so a Client that implements only the baseline still finds a match. The protocol version is not negotiated: only v2 is accepted (see [`authentication-flow.md`](authentication-flow.md) §2.6).
 4. Races the transports:
    * **UDP**: If IP & port are present, sends `PairingInit` every **500ms** (up to 15s) until `PairingResponse` arrives.
    * **BLE**: Computes `pairing_adv_id` from `(sid, pk)` and (after a **250ms** head start for LAN UDP, or immediately if no IP/UDP is available) runs a foreground hardware-filtered `ScanFilter` matching the exact 10-byte `pairing_adv_id`, connects GATT, requests `MTU 517`, subscribes to notifications on `PAIRING_CHAR_UUID`, and writes `PairingInit`.
@@ -124,8 +124,8 @@ Upon receiving `PairingInit` matching `session_id`:
 
 The abort of a refusal decided at that point is **sent without a MAC** (`auth_tag` empty): no $`K_{\text{dir}}`$ exists yet, so there is nothing to sign it with. That is the reason the decision belongs here and not after step 2 — a `PROTOCOL_ERROR` raised later could only be tagged under a key the phone never derived, which the phone's `verify_abort` reports as an invalid signature and (per Step 4) ignores. A tag-less abort is unauthenticated by construction and is likewise ignored, so the abort is informational for a peer that is misbehaving, and the Server's own deadline remains the backstop.
 
-1. The Client intersects each `supported_*` list from `PairingInit` with its own supported algorithms (preferring the active CSK's `SymmetricAlgorithm` and `HashAlgorithm` if a `CSK` already exists so all paired Servers remain compatible with multicast packets). If any intersection is empty, the Client sends `PairingAbort(UNSUPPORTED_ALGORITHM)` and aborts.
-2. The Client computes the canonical **Handshake Transcript Hash** $`H`$ over all security-relevant parameters (`version`, `session_id`, $`X_C`$, $`X_S`$, $`Ed_C`$, $`Ed_S`$, normalized device names, the full `supported_*` lists, and the selected algorithms — see [`cryptography-specification.md`](cryptography-specification.md)).
+1. The Client intersects each `supported_*` list from `PairingInit` with its own supported algorithms (filtering unknown wire IDs while keeping raw wire IDs in $`H`$; when `daemon.paired_servers` is non-empty, `csk_meta.json`'s `SymmetricAlgorithm` and `HashAlgorithm` — or the baseline if `csk_meta.json` is absent — are **strictly required** so all paired Servers remain compatible with multicast packets). If any intersection is empty or the pinned suite is missing, the Client sends `PairingAbort(UNSUPPORTED_ALGORITHM)` and aborts.
+2. The Client computes the canonical **Handshake Transcript Hash** $`H`$ over all security-relevant parameters (`version`, `session_id`, $`X_C`$, $`X_S`$, $`Ed_C`$, $`Ed_S`$, verbatim peer device names / truncated own names, the full raw `supported_*` lists, and the selected algorithms — see [`cryptography-specification.md`](cryptography-specification.md)).
 3. The Client signs `"tapauth-pair-client-sig-v2" || H` using its static Ed25519 private key ($`Ed_{C,\text{priv}}`$) to prove possession of $`Ed_C`$ and bind it to the transcript.
 4. The Client computes $`Z = \text{X25519}(x_C, X_S)`$ (aborting on all-zero low-order output) and derives:
    * $`\text{stage1} = \text{HKDF-Extract}_{\text{SHA256}}(\text{salt} = \text{PSK}_{\text{QR}},\; \text{IKM} = Z)`$
@@ -133,19 +133,19 @@ The abort of a refusal decided at that point is **sent without a MAC** (`auth_ta
    * $`K_{\text{c2s}} = \text{HKDF-Expand}(\text{PRK},\; \texttt{"tapauth-pair-v2-c2s"},\; 32)`$
    * $`K_{\text{s2c}} = \text{HKDF-Expand}(\text{PRK},\; \texttt{"tapauth-pair-v2-s2c"},\; 32)`$
    * $`\text{SAS\_bytes} = \text{HKDF-Expand}(\text{PRK},\; \texttt{"tapauth-pair-v2-sas"},\; 8)`$
-5. The Client sends `PairingResponse` on the winning transport (and over UDP caches it so duplicate `PairingInit` retries update `peer_addr` and receive the cached `PairingResponse`).
+5. The Client sends `PairingResponse` on the winning transport (and caches it on the locked transport for both UDP and BLE so duplicate identical `PairingInit` retries — updating `peer_addr` over UDP — or `PairingKeepalive` frames receive the cached `PairingResponse`).
 
 ### Step 4: Server QR Key Verification, Signature Check & Mutual SAS Comparison
 
 Before displaying the SAS to the user, the Server **must**:
 1. Perform a **constant-time equality check**: `response.client_x25519_public_key == qr.pk` (`ServerPairingSession::verify_response`, `shared/src/protocol/pairing/server.rs`). An active attacker cannot substitute $`X_C`$ even before SAS verification.
-2. Compute $`H`$ from its own view of the handshake fields and verify `response.client_signature` over `"tapauth-pair-client-sig-v2" || H` using `response.client_ed25519_public_key`.
-3. Verify the selected algorithms are in its own supported sets.
+2. Verify the selected algorithms are in its own supported sets.
+3. Compute $`H`$ from its own view of the handshake fields and verify `response.client_signature` over `"tapauth-pair-client-sig-v2" || H` using `response.client_ed25519_public_key`.
 4. Compute $`Z = \text{X25519}(x_S, X_C)`$ (rejecting all-zero output), $`\text{stage1}`$, $`\text{PRK}`$, $`K_{\text{c2s}}`$, $`K_{\text{s2c}}`$, and the 6-digit SAS, where $`n = \text{u64::from\_be\_bytes}(\text{SAS\_bytes}) \bmod 1{,}000{,}000`$:
    $`\text{SAS} = \text{format!}(\texttt{"\{:03\}-\{:03\}"},\; n / 1000,\; n \bmod 1000)`$
    i.e. the zero-padded three-digit halves joined by a hyphen (`format!("{:03}-{:03}", …)` in `shared/src/crypto/kdf.rs`, the string both sides display unchanged — `"123-456"`).
 
-A failing check does **not** produce a `PairingAbort`. The Server logs the rejection (`PairingResponse rejected: …`) and **silently drops the packet**, then keeps listening for an acceptable `PairingResponse` on either transport until its own response deadline expires (`server-android/app/src/main/java/dev/rourunisen/tapauth/network/PairingSession.kt:72-74`, `:473-500`, `:503-530`; the Rust entry point returns `ProtocolError::ChallengeMismatch` / `ProtocolError::UnsupportedAlgorithm` / `ProtocolError::InvalidMessageFormat` — the last one for a `client_device_name` over 64 UTF-8 bytes, which is refused rather than truncated — for the caller to swallow). This is deliberate: the pairing UDP port and the BLE characteristic are reachable by anyone on the link, so one spoofed packet must not be able to abort a pairing that is in progress. Only an *authenticated* `PairingAbort` (MAC'd under $`K_{\text{dir}}`$, see below) or the deadline ends the session early, and the Server's own abort reasons are limited to `USER_REJECTED_SAS` and `SESSION_EXPIRED` (`PairingSession.kt:177-181`). Tag 2 (`KEY_MISMATCH`) is `reserved` in [`proto/auth_protocol.proto`](../../../proto/auth_protocol.proto), and `PROTOCOL_ERROR` is never emitted for an unverifiable response — neither side learns why the packet was ignored.
+A failing check does **not** produce a `PairingAbort`. The Server logs the rejection (`PairingResponse rejected: …`) and **silently drops the packet**, then keeps listening for an acceptable `PairingResponse` on either transport until its own 30 s response deadline expires (`server-android/app/src/main/java/dev/rourunisen/tapauth/network/PairingSession.kt:82-84`, `:496-552`, `:599-618`; the Rust entry point returns `ProtocolError::ChallengeMismatch` / `ProtocolError::UnsupportedAlgorithm` / `ProtocolError::InvalidMessageFormat` — the last one for a `client_device_name` over 64 UTF-8 bytes, which is refused rather than truncated — for the caller to swallow). This is deliberate: the pairing UDP port and the BLE characteristic are reachable by anyone on the link, so one spoofed packet must not be able to abort a pairing that is in progress. Only an *authenticated* `PairingAbort` (MAC'd under $`K_{\text{dir}}`$, see below) or the deadline ends the session early, and the Server's own abort reasons are limited to `USER_REJECTED_SAS` and `SESSION_EXPIRED` (`PairingSession.kt:359`, `:646`). Tag 2 (`KEY_MISMATCH`) is `reserved` in [`proto/auth_protocol.proto`](../../../proto/auth_protocol.proto), and `PROTOCOL_ERROR` is never emitted for an unverifiable response — neither side learns why the packet was ignored.
 
 Because **both** $`K_{\text{c2s}}/K_{\text{s2c}}`$ and $`\text{SAS}`$ are derived from the two-stage $`\text{HKDF-Extract}`$ over $`\text{PSK}_{\text{QR}}`$, $`Z`$, and $`H`$, tampering with **any** field — $`X_C, X_S, Ed_C, Ed_S`$, device names, or negotiated algorithms — or scanning a mismatched $`\text{PSK}_{\text{QR}}`$ produces a completely different $`\text{PRK}`$ and causes an overwhelming SAS mismatch (1 in $`10^6`$) plus AEAD decryption failure.
 
@@ -158,7 +158,7 @@ Once the user approves the SAS on the Desktop (`CompletePairing` IPC):
 1. The Client constructs `PairingProvisionPayload { csk, username, client_hostname }` (so `username` and `client_hostname` are **authenticated and encrypted**, never sent in cleartext).
 2. The Client encrypts `PairingProvisionPayload` using **AEAD** under $`K_{\text{c2s}}`$ with a random 12-byte nonce and:
    $`\text{AAD} = \texttt{"tapauth-pair-v2-provision"} \parallel H`$
-3. Over UDP, the Client sends `PairingConfirmClient` to the latest `peer_addr` and retransmits every **500ms** until `PairingConfirmServer` (or `PairingAbort`) arrives or the session expires. Meanwhile, once the Phone has entered the awaiting-confirm state, it sends `PairingKeepalive` every **1000ms** over UDP so home NATs and QEMU SLIRP's ~4-second UDP NAT mapping do not expire during human SAS inspection. Over BLE, the Client notifies `PAIRING_CHAR_UUID`.
+3. On both UDP (to the latest `peer_addr`) and BLE (via `PAIRING_CHAR_UUID` notification), the Client sends `PairingConfirmClient` and retransmits every **500ms** until `PairingConfirmServer` (or `PairingAbort`) arrives or the session expires. Meanwhile, once the Phone has entered the awaiting-confirm state (180 s SAS approval timeout; stashing an early `PairingConfirmClient` until approval), it sends `PairingKeepalive` every **1000ms** over UDP so home NATs and QEMU SLIRP's ~4-second UDP NAT mapping do not expire during human SAS inspection.
 
 ### Step 6: Mutual Confirmation & Persistence (`PairingConfirmServer`)
 
@@ -169,4 +169,4 @@ Once the user confirms the SAS on the Phone **and** `PairingConfirmClient` arriv
 4. The Client decrypts `PairingConfirmServer` under $`K_{\text{s2c}}`$ with $`\text{AAD} = \texttt{"tapauth-pair-v2-complete"} \parallel H`$, verifies `server_signature` under $`Ed_S`$, persists `PairedServer` (including `Ed_S`, `selected_signature_algorithm`, `allowed_users += username`) and the active CSK algorithm metadata, and closes the pairing socket / stops BLE pairing advertisement.
 5. The session keys are **not** dropped by the completion proof. $`Z`$, $`\text{stage1}`$, and $`\text{PRK}`$ do not outlive the derivation ($`Z`$ and $`\text{stage1}`$ are dropped/zeroized as soon as the keys are derived, $`\text{PRK}`$ lives in a zeroizing buffer inside it) and each side takes its ephemeral X25519 secret and $`\text{PSK}_{\text{QR}}`$ at the same point, but $`K_{\text{c2s}}, K_{\text{s2c}}`$ and $`H`$ stay live until `conclude()`: the Client concludes once `verify_confirm_server` returns `Ok`, the Phone when its linger is over (or on an abort), so a retransmitted `PairingConfirmClient` can still be decrypted while the Client may be retrying. Releasing the session object also concludes it (`Drop`).
 
-`create_confirm_server` is therefore **not** a terminal transition: it records that the proof went out, which refuses a second proof and a late `create_init` (`ProtocolError::ConfirmationAlreadySent`), while `process_confirm_client` stays valid and idempotent — that is what lets the Phone answer the Client's retransmissions after the burst. `conclude()` is the only transition that ends a session: afterwards every entry point fails with `ProtocolError::SessionConcluded`, `verify_confirm_server` included (it reports the conclusion rather than a missing key, so the failure is not mistaken for a tampered message on the other side of the FFI), and both `create_abort` and dropping the session conclude it as well.
+`create_confirm_server` is therefore **not** a terminal transition: it records that the proof went out, which refuses a second proof and a late `create_init` (`ProtocolError::ConfirmationAlreadySent`), while `process_confirm_client` stays valid and idempotent — that is what lets the Phone answer the Client's retransmissions after the burst. `conclude()` is the only transition that ends a session: afterwards every entry point fails with `ProtocolError::SessionConcluded` (including desktop-only `verify_confirm_server`, which reports the conclusion rather than a missing key so the failure is not mistaken for a tampered message). Across the Android UniFFI boundary (`shared/src/ffi.rs`), `ffi::PairingSession::create_abort` and `Drop` both invoke `conclude()` as well (while on the desktop, `Session::on_cancel` calls `state.conclude()` explicitly).
