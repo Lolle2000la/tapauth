@@ -425,7 +425,8 @@ impl ClientConfigManager {
     }
 
     /// Whether the CSK algorithm metadata file is present on disk
-    pub fn has_csk_metadata_file(&self) -> bool {
+    #[cfg(test)]
+    pub(crate) fn has_csk_metadata_file(&self) -> bool {
         self.config_dir.join(CSK_META_FILE).exists()
     }
 
@@ -518,7 +519,8 @@ impl ClientConfigManager {
     }
 
     /// Remove a paired server
-    pub fn remove_paired_server(&self, id: &str) -> Result<(), ConfigError> {
+    #[cfg(test)]
+    pub(crate) fn remove_paired_server(&self, id: &str) -> Result<(), ConfigError> {
         let mut servers = self.load_paired_servers()?;
         servers.remove(id);
         self.save_paired_servers(&servers)?;
@@ -1255,7 +1257,10 @@ mod tests {
         fs::set_permissions(&csk_path, fs::Permissions::from_mode(0o644)).unwrap();
 
         assert!(
-            matches!(manager.load_csk(), Err(ConfigError::InsufficientPermissions)),
+            matches!(
+                manager.load_csk(),
+                Err(ConfigError::InsufficientPermissions)
+            ),
             "a 0644 key file must be refused by read_secure_file"
         );
     }

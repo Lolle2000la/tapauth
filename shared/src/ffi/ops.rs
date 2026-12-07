@@ -815,7 +815,10 @@ pub(crate) fn message_payload_type(wrapper_bytes: &[u8]) -> Result<PayloadType, 
     let wrapper = decode_wrapper(wrapper_bytes)?;
     match PayloadType::try_from(wrapper.payload_type) {
         Ok(PayloadType::Unspecified) | Err(_) => Err(TapauthError::Argument {
-            detail: format!("unknown or unspecified payload type {}", wrapper.payload_type),
+            detail: format!(
+                "unknown or unspecified payload type {}",
+                wrapper.payload_type
+            ),
         }),
         Ok(pt) => Ok(pt),
     }

@@ -2149,9 +2149,7 @@ mod tests {
         ));
 
         // An abort is what ends the session, and it is still available until then.
-        assert!(session
-            .create_abort(AbortReason::UserRejectedSas)
-            .is_ok());
+        assert!(session.create_abort(AbortReason::UserRejectedSas).is_ok());
         assert!(matches!(
             session.create_init(),
             Err(TapauthError::State { detail }) if detail.contains("concluded")
@@ -2538,9 +2536,7 @@ mod tests {
         // Phone → desktop, built last: creating an abort concludes the phone session,
         // so nothing else may run on it afterwards.
         let phone_abort = match decode_pairing_packet(
-            &session
-                .create_abort(AbortReason::UserRejectedSas)
-                .unwrap(),
+            &session.create_abort(AbortReason::UserRejectedSas).unwrap(),
         )
         .unwrap()
         .msg
@@ -2569,13 +2565,9 @@ mod tests {
             .verify_response(response_bytes, qr_pk.to_vec())
             .unwrap();
 
-        match decode_pairing_packet(
-            &session
-                .create_abort(AbortReason::SessionExpired)
-                .unwrap(),
-        )
-        .unwrap()
-        .msg
+        match decode_pairing_packet(&session.create_abort(AbortReason::SessionExpired).unwrap())
+            .unwrap()
+            .msg
         {
             Some(pairing_packet::Msg::Abort(abort)) => {
                 assert_eq!(abort.reason, PairingAbortReason::SessionExpired as i32);

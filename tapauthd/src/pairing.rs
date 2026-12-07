@@ -64,8 +64,9 @@
 //!   within one tick instead of rounding up to a whole interval.
 //! * [`SESSION_DEADLINE`] — 120 s for the whole session, from `StartPairing`. It
 //!   bounds the human SAS comparison without ever ringing the phone for longer
-//!   than `pam_operation_timeout_secs` (default 120 s), and it matches the GUI's
-//!   own 120 s IPC read timeout, so a `CompletePairing` that the daemon is still
+//!   than `pam_operation_timeout_secs` (default 120 s), and stays well below
+//!   the GUI's pairing IPC read timeouts (`CompletePairing`: 150 s,
+//!   `WaitForPairing`: 300 s), so a `CompletePairing` that the daemon is still
 //!   holding open cannot be cut off by the client first.
 //!
 //! ## Teardown

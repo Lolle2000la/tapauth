@@ -7,6 +7,7 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
+#[cfg(test)]
 use std::time::Duration;
 
 /// Default configuration path
@@ -414,6 +415,7 @@ impl TapAuthConfig {
     }
 
     /// Get the operation timeout as a Duration.
+    #[cfg(test)]
     pub fn operation_timeout(&self) -> Duration {
         Duration::from_secs(self.pam_operation_timeout_secs)
     }

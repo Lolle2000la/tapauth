@@ -30,7 +30,6 @@ x25519-dalek = { version = "3.0.0", features = [
 hkdf = "0.13"
 sha2 = "0.11"
 hmac = "0.13"
-rand = "0.10"
 subtle = "2"
 zeroize = { version = "1.9", features = ["derive"] }
 secrecy.workspace = true
@@ -39,7 +38,6 @@ secrecy.workspace = true
 prost.workspace = true
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { workspace = true }
-base64 = "0.23"
 toml.workspace = true
 
 # Async runtime
@@ -65,10 +63,10 @@ nix.workspace = true
 # The Rust↔Kotlin surface is generated from the proc-macro declarations in
 # `src/ffi.rs`; `uniffi` is optional so no other workspace crate gains it.
 uniffi = { version = "=0.32.2", optional = true }
-tracing-subscriber = { workspace = true, features = ["registry", "fmt"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 paranoid-android = { version = "0.2", features = ["api-30"] }
+tracing-subscriber = { workspace = true, features = ["registry", "fmt"] }
 
 [build-dependencies]
 prost-build.workspace = true

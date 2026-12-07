@@ -16,7 +16,7 @@ const DEFAULT_SOCKET: &str = "/run/tapauthd/tapauthd.sock";
 ///
 /// It must outlive the daemon's own bound: the worker answers a pending
 /// pairing at most `SESSION_REPLY_TIMEOUT` (135 s — `SESSION_DEADLINE`, 120 s,
-/// plus 5 s of slack) after `StartPairing`, see `tapauthd/src/pairing.rs`. A
+/// plus 15 s of slack) after `StartPairing`, see `tapauthd/src/pairing.rs`. A
 /// client read timeout at or below `SESSION_DEADLINE` therefore races the
 /// daemon into a spurious `ResponseTimeout` for a slow-but-legitimate pairing.
 /// `wait_for_pairing` keeps its own, longer 300 s read timeout.
@@ -359,7 +359,7 @@ pub async fn save_config(
     Ok(())
 }
 
-#[allow(dead_code)]
+#[cfg(feature = "tpm")]
 pub async fn recover_tpm() -> Result<(), GuiIpcError> {
     let request = ipc::AdminRequest {
         payload: Some(ipc::admin_request::Payload::RecoverTpm(

@@ -370,6 +370,7 @@ pub async fn create_multicast_socket(port: u16) -> Result<UdpSocket, NetworkErro
 }
 
 /// Create a UDP socket for listening on a specific port (async)
+#[cfg(test)]
 pub async fn create_listen_socket(port: u16) -> Result<UdpSocket, NetworkError> {
     let std_socket = bind_dual_stack_socket(port)?;
     let socket = UdpSocket::from_std(std_socket)?;
@@ -590,17 +591,6 @@ pub async fn send_udp_multicast_all_interfaces(
     }
 
     Ok(success_count)
-}
-
-/// Send an encrypted packet via UDP unicast - async
-pub async fn send_udp_unicast(
-    socket: &UdpSocket,
-    addr: SocketAddr,
-    packet: &EncryptedPacket,
-) -> Result<(), NetworkError> {
-    let data = packet.encode_to_vec();
-    socket.send_to(&data, addr).await?;
-    Ok(())
 }
 
 /// Receive an encrypted packet from UDP - async

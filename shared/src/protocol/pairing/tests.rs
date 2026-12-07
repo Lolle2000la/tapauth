@@ -664,7 +664,9 @@ fn authenticated_abort_round_trips() {
     assert_eq!(desktop_abort.auth_tag.len(), 32);
     assert!(phone.verify_abort(&desktop_abort).unwrap());
 
-    let phone_abort = phone.create_abort(PairingAbortReason::ProtocolError).unwrap();
+    let phone_abort = phone
+        .create_abort(PairingAbortReason::ProtocolError)
+        .unwrap();
     assert_eq!(phone_abort.reason, PairingAbortReason::ProtocolError as i32);
     assert_eq!(phone_abort.auth_tag.len(), 32);
     assert!(desktop.verify_abort(&phone_abort).unwrap());
@@ -1935,7 +1937,11 @@ fn full_pairing_round_trips_every_frame_through_the_wire_codec() {
     // directional key and fails with the key its own side uses.
     let phone_abort_bytes = wire(
         &started.session_id,
-        pairing_packet::Msg::Abort(phone.create_abort(PairingAbortReason::ProtocolError).unwrap()),
+        pairing_packet::Msg::Abort(
+            phone
+                .create_abort(PairingAbortReason::ProtocolError)
+                .unwrap(),
+        ),
     );
     let phone_abort = match read(&phone_abort_bytes, &started.session_id) {
         pairing_packet::Msg::Abort(abort) => abort,

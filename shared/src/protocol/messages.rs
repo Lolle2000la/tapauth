@@ -277,19 +277,6 @@ fn verify_challenge_field(field: &[u8], expected: &[u8; 32]) -> Result<(), Proto
     }
 }
 
-/// Create an AuthenticationRequest message (without signature)
-/// The signature will be added when wrapping in WrapperMessage
-pub fn create_auth_request(
-    username: &str,
-    hostname: &str,
-) -> Result<AuthenticationRequest, ProtocolError> {
-    let mut challenge = [0u8; 32];
-    getrandom::fill(&mut challenge)
-        .map_err(|_| ProtocolError::Crypto(CryptoError::RandomGenerationFailed))?;
-
-    create_auth_request_with_challenge(username, hostname, &challenge)
-}
-
 /// Create an AuthenticationRequest with an externally supplied 32-byte challenge
 pub fn create_auth_request_with_challenge(
     username: &str,
@@ -376,6 +363,7 @@ pub fn create_auth_request_with_context(
 }
 
 /// Validate timestamp in AuthenticationRequest (within ±60 seconds)
+#[cfg(test)]
 pub fn is_request_timestamp_valid(request: &AuthenticationRequest) -> bool {
     let now = match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
         Ok(d) => d.as_secs(),

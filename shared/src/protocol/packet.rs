@@ -156,7 +156,8 @@ pub fn wrap_auth_cancel(cancel: AuthenticationCancel) -> WrapperMessage {
 /// No authorization decision (grant, denial, cancel, "this challenge is answered")
 /// may be taken from this function's output; use `verify_auth_grant` /
 /// `verify_auth_denial` or `verify_and_decode_payload` for those.
-pub fn extract_challenge(wrapper: &WrapperMessage) -> Option<Vec<u8>> {
+#[cfg(test)]
+pub(crate) fn extract_challenge(wrapper: &WrapperMessage) -> Option<Vec<u8>> {
     let payload = wrapper.payload.as_slice();
     let payload_type = wrapper.payload_type;
 

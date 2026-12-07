@@ -175,6 +175,7 @@ impl UdpTransport {
     /// # Arguments
     /// * `socket` - Shared reference to an existing UDP socket
     /// * `port` - The UDP port the socket is bound to
+    #[cfg(test)]
     pub fn from_socket(socket: Arc<tokio::net::UdpSocket>, port: u16) -> Self {
         Self {
             socket,

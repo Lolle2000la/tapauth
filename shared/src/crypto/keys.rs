@@ -98,11 +98,6 @@ impl X25519KeyPair {
         self.public.to_bytes()
     }
 
-    /// Get secret key bytes (use with caution!)
-    pub fn secret_key_bytes(&self) -> [u8; 32] {
-        *self.secret_bytes.expose_secret()
-    }
-
     /// Perform Diffie-Hellman key exchange
     pub fn diffie_hellman(&self, their_public: &[u8; 32]) -> Result<[u8; 32], CryptoError> {
         let their_public_key = X25519PublicKey::from(*their_public);

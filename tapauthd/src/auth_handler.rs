@@ -2884,7 +2884,9 @@ pub(crate) mod tests {
             &csk,
             csk_meta.symmetric_algorithm,
             csk_meta.hash_algorithm,
-            &wrap_auth_request(create_auth_request("bob", "host").unwrap()),
+            &wrap_auth_request(
+                create_auth_request_with_challenge("bob", "host", &[0x55u8; 32]).unwrap(),
+            ),
         )
         .unwrap();
         let cancel1 = session1.create_cancel_packet().unwrap();

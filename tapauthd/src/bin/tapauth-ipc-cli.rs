@@ -18,7 +18,7 @@ const DEFAULT_SOCKET: &str = "/run/tapauthd/tapauthd.sock";
 /// (`wait-for-pairing`, `complete-pairing`).
 ///
 /// The daemon answers a pending pairing at most `SESSION_REPLY_TIMEOUT` (135 s:
-/// `SESSION_DEADLINE`, 120 s, plus 5 s of slack — `tapauthd/src/pairing.rs`)
+/// `SESSION_DEADLINE`, 120 s, plus 15 s of slack — `tapauthd/src/pairing.rs`)
 /// after `start-pairing`, so a shorter read timeout reports a
 /// slow-but-legitimate pairing here as a transport failure while the daemon is
 /// still working. Recheck that value when changing this one.

@@ -57,33 +57,6 @@ pub fn is_tpm_available() -> bool {
 
 /// Generate an Ed25519 keypair and seal it with TPM
 ///
-/// This creates a wrapping key in the TPM, encrypts the Ed25519 private key with it,
-/// and stores the encrypted key in the specified file.
-///
-/// # Arguments
-///
-/// * `sealed_key_path` - Path where the sealed key will be stored
-/// * `pcr_list` - Comma-separated list of PCR registers (e.g., "7,14" or "0,2,7,14")
-pub fn generate_and_seal_keypair(
-    sealed_key_path: &Path,
-    pcr_list: &str,
-) -> Result<Ed25519KeyPair, TpmKeyError> {
-    if !is_tpm_available() {
-        return Err(TpmKeyError::NotAvailable);
-    }
-
-    // Generate the Ed25519 keypair
-    let keypair = Ed25519KeyPair::generate()?;
-
-    // Get the private key bytes
-    let private_bytes = keypair.signing_key_bytes();
-
-    // Use TPM to seal the private key
-    seal_data_with_tpm(&private_bytes, sealed_key_path, pcr_list)?;
-
-    Ok(keypair)
-}
-
 /// Load an Ed25519 keypair that was sealed with TPM
 ///
 /// This retrieves the encrypted key from disk and uses the TPM to decrypt it.
@@ -188,7 +161,7 @@ pub fn seal_data_with_tpm(
 /// Unseal data using TPM (decrypt with TPM-bound key)
 ///
 /// This is made public so the config module can use it directly
-pub fn unseal_data_with_tpm(sealed_path: &Path) -> Result<Vec<u8>, TpmKeyError> {
+fn unseal_data_with_tpm(sealed_path: &Path) -> Result<Vec<u8>, TpmKeyError> {
     let temp_output = sealed_path.with_extension("tmp_out");
 
     // Load the sealed object and unseal it
@@ -254,14 +227,6 @@ pub fn unseal_data_with_tpm(sealed_path: &Path) -> Result<Vec<u8>, TpmKeyError> 
     let _ = std::fs::remove_file(temp_output.with_extension("ctx"));
 
     Ok(data)
-}
-
-/// Delete TPM-sealed key files
-pub fn delete_sealed_key(sealed_key_path: &Path) -> Result<(), TpmKeyError> {
-    // Remove the public and private portions
-    let _ = std::fs::remove_file(sealed_key_path.with_extension("pub"));
-    let _ = std::fs::remove_file(sealed_key_path.with_extension("priv"));
-    Ok(())
 }
 
 #[cfg(test)]

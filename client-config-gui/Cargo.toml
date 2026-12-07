@@ -21,9 +21,6 @@ iced = { version = "0.14", features = [
 fluent.workspace = true
 unic-langid.workspace = true
 
-# QR code generation
-qrcode = "0.14"
-
 # Async runtime
 tokio.workspace = true
 
@@ -41,6 +38,9 @@ bytes.workspace = true
 whoami = { workspace = true }
 native-dialog = "0.9"
 lucide-icons = "1.26"
+
+[dev-dependencies]
+qrcode = "0.14"
 
 [features]
 default = []

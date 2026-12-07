@@ -57,24 +57,6 @@ class RetransmissionManager {
         }
     }
 
-    /** Data class for BLE retransmission */
-    data class BleRetransmissionRequest(
-        val challenge: ByteArray,
-        val responseData: ByteArray,
-        val sendCallback: suspend (ByteArray) -> Unit,
-    ) {
-        override fun equals(other: Any?): Boolean {
-            if (this === other) return true
-            if (javaClass != other?.javaClass) return false
-            other as BleRetransmissionRequest
-            return challenge.contentEquals(other.challenge)
-        }
-
-        override fun hashCode(): Int {
-            return challenge.contentHashCode()
-        }
-    }
-
     /** Start retransmitting a grant/denial over UDP */
     fun startUdpRetransmission(scope: CoroutineScope, request: UdpRetransmissionRequest) {
         val challengeKey = request.challenge.toHex()
@@ -133,63 +115,6 @@ class RetransmissionManager {
             Log.d(
                 TAG,
                 "UDP retransmission completed for challenge ${challengeKey.take(16)}... (attempts=$attempts)",
-            )
-        }
-
-        activeRetransmissions[challengeKey] = job
-    }
-
-    /** Start retransmitting a grant/denial over BLE */
-    fun startBleRetransmission(scope: CoroutineScope, request: BleRetransmissionRequest) {
-        val challengeKey = request.challenge.toHex()
-
-        // Cancel any existing retransmission for this challenge
-        stopRetransmission(challengeKey)
-
-        Log.d(TAG, "Starting BLE retransmission for challenge ${challengeKey.take(16)}...")
-
-        val job = scope.launch {
-            var attempts = 0
-            val startTime = android.os.SystemClock.elapsedRealtime()
-
-            while (isActive && attempts < MAX_RETRANSMISSION_ATTEMPTS) {
-                try {
-                    // Send the response via callback
-                    request.sendCallback(request.responseData)
-                    attempts++
-
-                    val elapsed = android.os.SystemClock.elapsedRealtime() - startTime
-                    Log.d(TAG, "BLE retransmission attempt #$attempts (elapsed=${elapsed}ms)")
-
-                    // Check if we've exceeded max duration or attempts
-                    if (elapsed >= MAX_RETRANSMISSION_DURATION_MS) {
-                        Log.w(TAG, "BLE retransmission timeout after ${elapsed}ms, stopping")
-                        break
-                    }
-
-                    if (attempts >= MAX_RETRANSMISSION_ATTEMPTS) {
-                        Log.w(
-                            TAG,
-                            "BLE retransmission max attempts reached ($attempts), stopping",
-                        )
-                        break
-                    }
-
-                    // Wait for the fixed interval
-                    delay(RETRANSMISSION_INTERVAL_MS)
-                } catch (e: Exception) {
-                    if (isActive) {
-                        Log.e(TAG, "Error during BLE retransmission", e)
-                    }
-                    break
-                }
-            }
-
-            // Clean up
-            activeRetransmissions.remove(challengeKey)
-            Log.d(
-                TAG,
-                "BLE retransmission completed for challenge ${challengeKey.take(16)}... (attempts=$attempts)",
             )
         }
 

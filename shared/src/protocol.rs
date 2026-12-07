@@ -3,9 +3,7 @@ pub mod messages;
 pub mod packet;
 pub mod pairing;
 
-pub use messages::*;
-pub use packet::*;
-pub use pairing::*;
+pub use messages::ProtocolError;
 
 // Re-export protobuf types
 pub mod pb {
