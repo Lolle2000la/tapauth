@@ -16,7 +16,7 @@ mod ble;
 // Re-export the Transport trait and implementations at module level
 pub(crate) use selection::EnabledTransports;
 pub use types::ReceiveResult;
-pub use udp::UdpTransport;
+pub use udp::{UdpDispatcher, UdpTransport};
 
 #[cfg(feature = "ble")]
 pub use ble::{BleTransport, PairingBleSession, ServerVerifier};

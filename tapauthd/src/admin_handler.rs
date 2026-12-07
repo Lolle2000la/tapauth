@@ -214,13 +214,16 @@ mod tests {
     /// reports some other failure does not pass.
     #[tokio::test]
     async fn start_pairing_without_any_transport_is_refused() {
+        let udp_socket = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let udp_dispatcher = Arc::new(crate::transport::UdpDispatcher::new(udp_socket.clone()));
         let daemon = Arc::new(DaemonState {
             config_manager: Arc::new(shared::config::ClientConfigManager::new()),
             paired_servers: Arc::new(std::collections::HashMap::new()),
             keypair: None,
             csk: None,
             hostname: "host".to_string(),
-            udp_socket: Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap()),
+            udp_socket,
+            udp_dispatcher,
             init_error: None,
         });
         let pairing_state: Arc<Mutex<Option<PairingState>>> = Arc::new(Mutex::new(None));
@@ -262,13 +265,16 @@ mod tests {
     /// dirties the in-memory snapshot for a request that changed nothing.
     #[tokio::test]
     async fn only_a_mutating_request_reloads_the_daemon() {
+        let udp_socket = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let udp_dispatcher = Arc::new(crate::transport::UdpDispatcher::new(udp_socket.clone()));
         let daemon = Arc::new(DaemonState {
             config_manager: Arc::new(shared::config::ClientConfigManager::new()),
             paired_servers: Arc::new(std::collections::HashMap::new()),
             keypair: None,
             csk: None,
             hostname: "host".to_string(),
-            udp_socket: Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap()),
+            udp_socket,
+            udp_dispatcher,
             init_error: None,
         });
         let pairing_state: Arc<Mutex<Option<PairingState>>> = Arc::new(Mutex::new(None));

@@ -256,6 +256,7 @@ pub struct DaemonState {
     pub csk: Option<ClientSymmetricKey>,
     pub hostname: String,
     pub udp_socket: Arc<tokio::net::UdpSocket>,
+    pub udp_dispatcher: Arc<crate::transport::UdpDispatcher>,
     pub init_error: Option<String>, // Stores TPM or other initialization errors
 }
 
@@ -294,13 +295,17 @@ impl DaemonState {
         let config = config_manager.load_config()?;
         let hostname = config.hostname;
 
+        let udp_socket = Arc::new(udp_socket);
+        let udp_dispatcher = Arc::new(crate::transport::UdpDispatcher::new(udp_socket.clone()));
+
         Ok(Self {
             config_manager,
             paired_servers,
             keypair,
             csk,
             hostname,
-            udp_socket: Arc::new(udp_socket),
+            udp_socket,
+            udp_dispatcher,
             init_error,
         })
     }
@@ -373,6 +378,7 @@ impl DaemonState {
             csk,
             hostname: config.hostname,
             udp_socket: self.udp_socket.clone(),
+            udp_dispatcher: self.udp_dispatcher.clone(),
             init_error,
         })
     }
@@ -723,8 +729,11 @@ impl AuthSession {
         AuthHandlerError,
     > {
         let toml_config = shared::config::TapAuthConfig::load();
-        let udp_transport =
-            UdpTransport::from_socket(self.state.udp_socket.clone(), toml_config.udp_port);
+        let udp_transport = UdpTransport::from_dispatcher(
+            self.state.udp_socket.clone(),
+            toml_config.udp_port,
+            &self.state.udp_dispatcher,
+        );
 
         // Safety: csk is Some after the health check in handle_authenticate
         let csk = self
@@ -1137,8 +1146,11 @@ impl AuthSession {
         timeout_duration: Duration,
     ) -> Result<(), AuthHandlerError> {
         let toml_config = shared::config::TapAuthConfig::load();
-        let transport =
-            UdpTransport::from_socket(self.state.udp_socket.clone(), toml_config.udp_port);
+        let transport = UdpTransport::from_dispatcher(
+            self.state.udp_socket.clone(),
+            toml_config.udp_port,
+            &self.state.udp_dispatcher,
+        );
         let transport_arc = Arc::new(transport);
         let run = Arc::new(self.run_params());
         let cancel_packet = self.create_cancel_packet()?;
@@ -1830,13 +1842,16 @@ mod tests {
         paired.insert("phone-a".to_string(), phone_a);
         paired.insert("phone-b".to_string(), phone_b);
 
+        let udp_socket = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let udp_dispatcher = Arc::new(crate::transport::UdpDispatcher::new(udp_socket.clone()));
         let state = Arc::new(DaemonState {
             config_manager: Arc::new(ClientConfigManager::new()),
             paired_servers: Arc::new(paired.clone()),
             keypair: Some(Ed25519KeyPair::generate().unwrap()),
             csk: Some(ClientSymmetricKey::generate().unwrap()),
             hostname: "host".to_string(),
-            udp_socket: Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap()),
+            udp_socket,
+            udp_dispatcher,
             init_error: None,
         });
 
@@ -1877,13 +1892,16 @@ mod tests {
     /// The same `DaemonState` every test in this module shares: healthy keys, the
     /// fixture's paired servers, and a loopback socket.
     async fn test_state(paired: HashMap<String, PairedServer>) -> DaemonState {
+        let udp_socket = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let udp_dispatcher = Arc::new(crate::transport::UdpDispatcher::new(udp_socket.clone()));
         DaemonState {
             config_manager: Arc::new(ClientConfigManager::new()),
             paired_servers: Arc::new(paired),
             keypair: Some(Ed25519KeyPair::generate().unwrap()),
             csk: Some(ClientSymmetricKey::generate().unwrap()),
             hostname: "host".to_string(),
-            udp_socket: Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap()),
+            udp_socket,
+            udp_dispatcher,
             init_error: None,
         }
     }

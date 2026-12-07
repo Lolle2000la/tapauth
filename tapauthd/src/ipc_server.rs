@@ -386,13 +386,16 @@ mod tests {
     /// keys: [`handle_pam_authenticate`] then concludes at "No paired devices
     /// configured", so a test drives the whole request path without a transport.
     async fn test_server_state() -> (Arc<ServerState>, Arc<DaemonState>) {
+        let udp_socket = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let udp_dispatcher = Arc::new(crate::transport::UdpDispatcher::new(udp_socket.clone()));
         let daemon = Arc::new(DaemonState {
             config_manager: Arc::new(shared::config::ClientConfigManager::new()),
             paired_servers: Arc::new(HashMap::new()),
             keypair: None,
             csk: None,
             hostname: "host".to_string(),
-            udp_socket: Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap()),
+            udp_socket,
+            udp_dispatcher,
             init_error: None,
         });
         let state = Arc::new(ServerState {

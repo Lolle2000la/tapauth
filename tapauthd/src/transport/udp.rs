@@ -10,8 +10,129 @@ use shared::network::{
 };
 use shared::protocol::pb::EncryptedPacket;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::sync::mpsc;
+
+const UDP_SUBSCRIBER_CHANNEL_CAP: usize = 64;
+
+type SubscriberList = Arc<Mutex<Vec<(u64, mpsc::Sender<(EncryptedPacket, SocketAddr)>)>>>;
+
+struct UdpDispatcherInner {
+    subscribers: SubscriberList,
+    next_id: AtomicU64,
+    reader_abort: Option<tokio::task::AbortHandle>,
+}
+
+impl Drop for UdpDispatcherInner {
+    fn drop(&mut self) {
+        if let Some(abort) = self.reader_abort.take() {
+            abort.abort();
+        }
+    }
+}
+
+/// Daemon-wide UDP socket reader that demultiplexes incoming datagrams to
+/// active authentication attempts and discards frames when idle.
+pub struct UdpDispatcher {
+    inner: Arc<UdpDispatcherInner>,
+}
+
+/// Active subscription for one authentication attempt; unregisters on drop.
+pub struct UdpSubscription {
+    id: u64,
+    rx: tokio::sync::Mutex<mpsc::Receiver<(EncryptedPacket, SocketAddr)>>,
+    subscribers: SubscriberList,
+}
+
+impl Drop for UdpSubscription {
+    fn drop(&mut self) {
+        let mut guard = self
+            .subscribers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.retain(|(id, _)| *id != self.id);
+    }
+}
+
+impl UdpDispatcher {
+    /// Start a single background reader loop on `socket` (when a Tokio runtime
+    /// is active) that continuously drains datagrams and fans them out to
+    /// registered attempts.
+    pub fn new(socket: Arc<tokio::net::UdpSocket>) -> Self {
+        let subscribers: SubscriberList = Arc::new(Mutex::new(Vec::new()));
+        let reader_abort = tokio::runtime::Handle::try_current().ok().map(|handle| {
+            let subs = subscribers.clone();
+            handle
+                .spawn(async move {
+                    loop {
+                        match try_receive_udp_packet(&socket, Duration::from_millis(200)).await {
+                            Ok(Some((packet, addr))) => {
+                                Self::dispatch_to_subscribers(&subs, packet, addr);
+                            }
+                            Ok(None) => {}
+                            Err(e) => {
+                                tracing::debug!("UDP dispatcher receive error: {}", e);
+                                tokio::time::sleep(Duration::from_millis(10)).await;
+                            }
+                        }
+                    }
+                })
+                .abort_handle()
+        });
+
+        Self {
+            inner: Arc::new(UdpDispatcherInner {
+                subscribers,
+                next_id: AtomicU64::new(1),
+                reader_abort,
+            }),
+        }
+    }
+
+    fn dispatch_to_subscribers(
+        subscribers: &SubscriberList,
+        packet: EncryptedPacket,
+        addr: SocketAddr,
+    ) {
+        let mut guard = subscribers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.retain(|(_, tx)| match tx.try_send((packet.clone(), addr)) {
+            Ok(()) => true,
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                tracing::debug!("Dropping UDP response for slow subscriber");
+                true
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => false,
+        });
+    }
+
+    #[cfg(test)]
+    fn dispatch_packet(&self, packet: EncryptedPacket, addr: SocketAddr) {
+        Self::dispatch_to_subscribers(&self.inner.subscribers, packet, addr);
+    }
+
+    /// Subscribe an authentication attempt to receive incoming UDP packets.
+    pub fn subscribe(&self) -> UdpSubscription {
+        let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = mpsc::channel(UDP_SUBSCRIBER_CHANNEL_CAP);
+        {
+            let mut guard = self
+                .inner
+                .subscribers
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.push((id, tx));
+        }
+        UdpSubscription {
+            id,
+            rx: tokio::sync::Mutex::new(rx),
+            subscribers: self.inner.subscribers.clone(),
+        }
+    }
+}
 
 /// UDP transport using multicast on both address families.
 ///
@@ -20,6 +141,7 @@ use std::time::Duration;
 pub struct UdpTransport {
     socket: Arc<tokio::net::UdpSocket>,
     port: u16,
+    subscription: Option<UdpSubscription>,
     /// Source address of the response the session accepted as authenticated by a
     /// Server authorized for the request, recorded through
     /// [`Transport::record_authenticated_peer`].
@@ -33,7 +155,22 @@ pub struct UdpTransport {
 }
 
 impl UdpTransport {
-    /// Create a UDP transport from an existing shared socket
+    /// Create a UDP transport subscribed to the daemon's shared [`UdpDispatcher`].
+    pub fn from_dispatcher(
+        socket: Arc<tokio::net::UdpSocket>,
+        port: u16,
+        dispatcher: &UdpDispatcher,
+    ) -> Self {
+        Self {
+            socket,
+            port,
+            subscription: Some(dispatcher.subscribe()),
+            last_peer_addr: Mutex::new(None),
+        }
+    }
+
+    /// Create a UDP transport from an existing shared socket (for cancel sends or
+    /// standalone socket tests).
     ///
     /// # Arguments
     /// * `socket` - Shared reference to an existing UDP socket
@@ -42,6 +179,7 @@ impl UdpTransport {
         Self {
             socket,
             port,
+            subscription: None,
             last_peer_addr: Mutex::new(None),
         }
     }
@@ -156,9 +294,17 @@ impl Transport for UdpTransport {
         timeout: Duration,
         _csk_meta: &CskMetadata,
     ) -> Result<ReceiveResult, AuthError> {
-        match try_receive_udp_packet(&self.socket, timeout).await? {
-            Some((packet, addr)) => Ok(self.deliver_datagram(packet, addr)),
-            None => Ok(ReceiveResult::Timeout),
+        if let Some(sub) = &self.subscription {
+            let mut rx = sub.rx.lock().await;
+            match tokio::time::timeout(timeout, rx.recv()).await {
+                Ok(Some((packet, addr))) => Ok(self.deliver_datagram(packet, addr)),
+                Ok(None) | Err(_) => Ok(ReceiveResult::Timeout),
+            }
+        } else {
+            match try_receive_udp_packet(&self.socket, timeout).await? {
+                Some((packet, addr)) => Ok(self.deliver_datagram(packet, addr)),
+                None => Ok(ReceiveResult::Timeout),
+            }
         }
     }
 
@@ -401,5 +547,131 @@ mod tests {
             ReceiveResult::Response(_, source) => assert_eq!(source, peer_addr),
             ReceiveResult::Timeout => panic!("the valid response was never delivered"),
         }
+    }
+
+    #[tokio::test]
+    async fn dispatcher_fans_out_to_concurrent_subscribers_and_discards_when_idle() {
+        let server_sock = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let local = server_sock.local_addr().unwrap();
+        let dispatcher = UdpDispatcher::new(server_sock.clone());
+        let addr = SocketAddr::from(([10, 0, 0, 5], 36_692));
+
+        // 1. Stray packet when no attempt is live is discarded immediately.
+        let mut stray = sample_packet();
+        stray.temporal_identifier = vec![0xAA; 16];
+        dispatcher.dispatch_packet(stray, addr);
+
+        let t_after_stray =
+            UdpTransport::from_dispatcher(server_sock.clone(), local.port(), &dispatcher);
+        assert!(matches!(
+            t_after_stray
+                .receive_response(Duration::from_millis(20), &CskMetadata::default())
+                .await
+                .unwrap(),
+            ReceiveResult::Timeout
+        ));
+        drop(t_after_stray);
+
+        // 2. Two concurrent attempts both receive packets without stealing from each other.
+        let t1 = UdpTransport::from_dispatcher(server_sock.clone(), local.port(), &dispatcher);
+        let t2 = UdpTransport::from_dispatcher(server_sock, local.port(), &dispatcher);
+
+        let mut p1 = sample_packet();
+        p1.temporal_identifier = vec![0x11; 16];
+        let mut p2 = sample_packet();
+        p2.temporal_identifier = vec![0x22; 16];
+        dispatcher.dispatch_packet(p1, addr);
+        dispatcher.dispatch_packet(p2, addr);
+
+        let mut seen1 = Vec::new();
+        while let ReceiveResult::Response(pkt, _) = t1
+            .receive_response(Duration::from_millis(50), &CskMetadata::default())
+            .await
+            .unwrap()
+        {
+            seen1.push(pkt.temporal_identifier);
+            if seen1.len() == 2 {
+                break;
+            }
+        }
+        let mut seen2 = Vec::new();
+        while let ReceiveResult::Response(pkt, _) = t2
+            .receive_response(Duration::from_millis(50), &CskMetadata::default())
+            .await
+            .unwrap()
+        {
+            seen2.push(pkt.temporal_identifier);
+            if seen2.len() == 2 {
+                break;
+            }
+        }
+        assert!(seen1.contains(&vec![0x11; 16]));
+        assert!(seen2.contains(&vec![0x22; 16]));
+    }
+
+    #[cfg(feature = "dev-udp-loopback")]
+    #[tokio::test]
+    async fn concurrent_udp_attempts_receive_own_replies_and_stray_datagrams_are_discarded() {
+        std::env::set_var("TAPAUTH_DEV_MODE", "1");
+        let server_sock = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let local = server_sock.local_addr().unwrap();
+        let dispatcher = UdpDispatcher::new(server_sock.clone());
+
+        let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+        // 1. Stray datagram sent while NO attempt is subscribed must be drained and discarded.
+        let mut stray = sample_packet();
+        stray.temporal_identifier = vec![0xAA; 16];
+        peer.send_to(&stray.encode_to_vec(), local).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        // Next attempt must NOT see the stray frame.
+        let t_after_stray =
+            UdpTransport::from_dispatcher(server_sock.clone(), local.port(), &dispatcher);
+        assert!(matches!(
+            t_after_stray
+                .receive_response(Duration::from_millis(40), &CskMetadata::default())
+                .await
+                .unwrap(),
+            ReceiveResult::Timeout
+        ));
+        drop(t_after_stray);
+
+        // 2. Two concurrent attempts both receive replies sent for each of them.
+        let t1 = UdpTransport::from_dispatcher(server_sock.clone(), local.port(), &dispatcher);
+        let t2 = UdpTransport::from_dispatcher(server_sock, local.port(), &dispatcher);
+
+        let mut p1 = sample_packet();
+        p1.temporal_identifier = vec![0x11; 16];
+        let mut p2 = sample_packet();
+        p2.temporal_identifier = vec![0x22; 16];
+
+        peer.send_to(&p1.encode_to_vec(), local).await.unwrap();
+        peer.send_to(&p2.encode_to_vec(), local).await.unwrap();
+
+        let mut seen1 = Vec::new();
+        while let ReceiveResult::Response(pkt, _) = t1
+            .receive_response(Duration::from_millis(80), &CskMetadata::default())
+            .await
+            .unwrap()
+        {
+            seen1.push(pkt.temporal_identifier);
+            if seen1.len() == 2 {
+                break;
+            }
+        }
+        let mut seen2 = Vec::new();
+        while let ReceiveResult::Response(pkt, _) = t2
+            .receive_response(Duration::from_millis(80), &CskMetadata::default())
+            .await
+            .unwrap()
+        {
+            seen2.push(pkt.temporal_identifier);
+            if seen2.len() == 2 {
+                break;
+            }
+        }
+        assert!(seen1.contains(&vec![0x11; 16]));
+        assert!(seen2.contains(&vec![0x22; 16]));
     }
 }
