@@ -1098,9 +1098,13 @@ impl Session {
                     None => break,
                 },
                 _ = &mut deadline => Step::Expired,
-                frame = self.link.recv() => Step::Ble(frame),
-                received = recv_datagram(self.udp.as_ref(), &mut buffer) => Step::Udp(received),
                 _ = ticker.tick() => Step::Tick,
+                io = async {
+                    tokio::select! {
+                        frame = self.link.recv() => Step::Ble(frame),
+                        received = recv_datagram(self.udp.as_ref(), &mut buffer) => Step::Udp(received),
+                    }
+                } => io,
             };
 
             let flow = match step {
@@ -3448,6 +3452,68 @@ mod tests {
         assert!(
             finished.is_ok(),
             "the teardown never finished: a step is awaited without a bound"
+        );
+    }
+
+    #[tokio::test]
+    async fn unrelated_udp_datagrams_do_not_starve_the_provisioning_pump() {
+        let Some((session, mut phone, phone_socket, daemon_addr, session_id, _phone_key)) =
+            session_and_verified_phone().await
+        else {
+            return;
+        };
+
+        // Continuously flood unrelated datagrams at the pairing port so recv_datagram
+        // is always ready; the 100ms provisioning tick and completion must still run.
+        let flood_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let flood_task = tokio::spawn(async move {
+            let garbage = [0xEEu8; 32];
+            loop {
+                let _ = flood_socket.send_to(&garbage, daemon_addr).await;
+                tokio::task::yield_now().await;
+            }
+        });
+
+        let csk = shared::ClientSymmetricKey::generate().unwrap();
+        let csk_bytes = *csk.as_bytes();
+        let cmd = session.command_sender();
+        let completion = tokio::spawn(async move {
+            request_completion(&cmd, csk, "alice".to_string(), "host".to_string()).await
+        });
+
+        // Wait for PairingConfirmClient while flood is active, then drop the first
+        // copy so we also prove the 500ms ticker-driven retransmit still fires!
+        let _first = match recv_frame(&phone_socket).await.msg {
+            Some(pairing_packet::Msg::ConfirmClient(c)) => c,
+            other => panic!("expected ConfirmClient, got {other:?}"),
+        };
+        let retried = match tokio::time::timeout(Duration::from_secs(2), recv_frame(&phone_socket))
+            .await
+            .expect("provisioning pump was starved of its retry tick by UDP flood")
+            .msg
+        {
+            Some(pairing_packet::Msg::ConfirmClient(c)) => c,
+            other => panic!("expected retried ConfirmClient, got {other:?}"),
+        };
+
+        let _provisioned = phone.process_confirm_client(&retried).unwrap();
+        let confirm_server = phone.create_confirm_server(&csk_bytes).unwrap();
+        send_frame(
+            &phone_socket,
+            daemon_addr,
+            session_id,
+            pairing_packet::Msg::ConfirmServer(confirm_server),
+        )
+        .await;
+
+        let outcome = tokio::time::timeout(Duration::from_secs(2), completion)
+            .await
+            .expect("pairing completion was starved by unrelated UDP datagrams")
+            .unwrap();
+        flood_task.abort();
+        assert!(
+            outcome.is_ok(),
+            "pairing completion must succeed under flood"
         );
     }
 }
