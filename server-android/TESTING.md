@@ -53,7 +53,7 @@ The project uses a custom `TapAuthTestRunner` that replaces the production `TapA
 Located in `androidTest/`, these instrumentation tests validate the JNI boundary:
 
 - **Key Generation**: Ed25519, X25519 keypair generation
-- **Key Exchange**: X25519 Diffie-Hellman, and the HKDF-SHA256 `K_c2s`/`K_s2c`/SAS derivation salted with the handshake transcript `H` (there is no PSK in v2: the only symmetric key is the CSK)
+- **Key Exchange**: X25519 Diffie-Hellman plus the 256-bit one-time optical QR PSK (`PSK_QR`, all-zero rejected and never sent on the wire) mixed in a two-stage HKDF-SHA256 (`PSK_QR` -> `Z` -> `H`) to derive `K_c2s`/`K_s2c`/SAS
 - **Temporal IDs**: Generation and verification for UDP (16 bytes) and BLE (10 bytes)
 - **Encryption**: CSK encryption/decryption with AES-256-GCM
 - **Signatures**: Ed25519 signing and verification consistency

@@ -9,6 +9,14 @@ use native_dialog::{DialogBuilder, MessageLevel};
 
 fn main() -> iced::Result {
     let args: Vec<String> = std::env::args().collect();
+    if args
+        .iter()
+        .skip(1)
+        .any(|arg| arg == "--version" || arg == "-V")
+    {
+        println!("tapauth-config {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     let mut forced_locale = None;
     if let Some(pos) = args.iter().position(|arg| arg == "--locale") {
         if pos + 1 < args.len() {

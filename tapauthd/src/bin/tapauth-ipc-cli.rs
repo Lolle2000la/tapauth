@@ -191,6 +191,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     match args[1].as_str() {
+        "--version" | "-V" => {
+            println!("tapauth-ipc-cli {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
         "start-pairing" => cmd_start_pairing().await?,
         "wait-for-pairing" => cmd_wait_for_pairing(&args[2..]).await?,
         "complete-pairing" => cmd_complete_pairing(&args[2..]).await?,

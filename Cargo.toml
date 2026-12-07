@@ -8,6 +8,9 @@ members = ["shared", "client-pam", "client-config-gui", "tapauthd"]
 # dependencies. (The root lock mentions `libfuzzer-sys` regardless — via `rav1e`.)
 exclude = ["fuzz"]
 
+[workspace.package]
+version = "2.0.0"
+
 [workspace.dependencies]
 # Shared library (used by all consuming crates)
 shared = { path = "shared" }

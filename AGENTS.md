@@ -22,8 +22,7 @@ tapauthd/        # bin, the systemd daemon
 fuzz/            # cargo-fuzz crate (nightly) - excluded from the workspace, `exclude = ["fuzz"]`
 ```
 
-The first four are the workspace; `fuzz/` is not a member and nothing here builds it (its own
-`fuzz/Cargo.lock` pins its dependencies).
+The first four are the workspace; `fuzz/` is not a workspace member (so no `--workspace` command builds it; CI checks it explicitly with `cargo check --manifest-path fuzz/Cargo.toml --bins`), and its own `fuzz/Cargo.lock` pins its dependencies.
 
 ### Exact CI commands (verified)
 ```bash
@@ -48,11 +47,16 @@ cargo test --manifest-path client-pam/Cargo.toml
 cargo test --manifest-path client-config-gui/Cargo.toml
 cargo test --workspace
 
-# Lint/format:
+# Lint/format (matching .github/workflows/ci.yml):
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets --all-features -- -D warnings
-# ^ NOTE: --all-features may fail locally (pulls in jni, which needs libjvm/JDK headers).
-#    Use per-crate feature combos from CI (see feature table below).
+cargo check --manifest-path fuzz/Cargo.toml --bins --locked
+cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy -p tapauthd --features fallback-socket --all-targets -- -D warnings
+cargo clippy -p tapauthd --no-default-features --features ble,dev-udp-loopback,dev-polkit-bypass --all-targets -- -D warnings
+cargo clippy -p tapauthd --features dev-state-override --all-targets -- -D warnings
+cargo clippy -p shared --features tpm --all-targets -- -D warnings
+cargo clippy -p tapauthd --features tpm --all-targets -- -D warnings
+cargo clippy -p client-config-gui --features tpm --all-targets -- -D warnings
 ```
 
 ### Android
@@ -232,7 +236,7 @@ Once persisting has begun, `PairingCommitLatch` makes the commit and a release m
   - `device-lifecycle.md` — un-pairing, key rotation
 
 ## Security Constraints
-- **Rust is the source of truth** for protocol logic, crypto, and packet structure.
+- **Rust owns protocol, crypto, and packet structure**, with two deliberate vector-pinned Kotlin mirrors (`server-android/app/src/main/java/dev/rourunisen/tapauth/data/Models.kt` for the pairing-URL parser and `server-android/app/src/main/java/dev/rourunisen/tapauth/data/ContextSanitizer.kt` for context sanitization, kept in Kotlin because `./gradlew test` cannot load `libshared.so`) governed by `shared/testdata/pairing_url_vectors.json` and `shared/testdata/context_sanitizer_vectors.json`. Edit the vector corpus first, never one implementation alone.
 - **No static identifiers** in cleartext during authentication (use rotating temporal IDs: HMAC-SHA256 of the 60s time window, keyed by the CSK — `HashAlgorithm::SHA256`, the only hash v2 implements. The pre-release `BLAKE3` tag `2` is `reserved` and refused rather than derived).
 - **Replay protection**: challenge nonces + 60-second timestamp window. Do not remove these checks.
 - **Config files**: mode 600 for files, 700 for directories under `/var/lib/tapauth/`, owned by `tapauthd` user.

@@ -46,6 +46,14 @@ use tokio::sync::{Mutex, RwLock};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if std::env::args()
+        .skip(1)
+        .any(|arg| arg == "--version" || arg == "-V")
+    {
+        println!("tapauthd {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+
     let (listener, server_state, using_systemd_socket) = bootstrap().await?;
     // The flag is only consulted by the fallback-socket shutdown path.
     #[cfg(not(feature = "fallback-socket"))]
@@ -101,7 +109,7 @@ async fn bootstrap(
 ) -> Result<(UnixListener, Arc<ipc_server::ServerState>, bool), Box<dyn std::error::Error>> {
     logging::init_logging();
 
-    tracing::info!("tapauthd starting...");
+    tracing::info!("tapauthd {} starting...", env!("CARGO_PKG_VERSION"));
 
     // Load TOML configuration to get UDP port
     let toml_config = shared::config::TapAuthConfig::load();
