@@ -27,7 +27,89 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
-use tokio::sync::mpsc::{self, UnboundedReceiver};
+use tokio::sync::mpsc::{self, Receiver};
+
+const BLE_WRITE_QUEUE_CAP: usize = 64;
+const BLE_DROP_LOG_WINDOW: Duration = Duration::from_secs(60);
+
+struct BleDropLogGate {
+    state: std::sync::Mutex<Option<(Instant, u64)>>,
+}
+
+impl BleDropLogGate {
+    fn new() -> Self {
+        Self {
+            state: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// Returns `Some(suppressed_since_last_log)` when a warning should be emitted
+    /// (on the first drop or once `BLE_DROP_LOG_WINDOW` has elapsed), or `None`
+    /// while inside the suppression window.
+    fn record_drop(&self, now: Instant) -> Option<u64> {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match *guard {
+            None => {
+                *guard = Some((now, 0));
+                Some(0)
+            }
+            Some((window_start, suppressed)) => {
+                if now.saturating_duration_since(window_start) >= BLE_DROP_LOG_WINDOW {
+                    *guard = Some((now, 0));
+                    Some(suppressed)
+                } else {
+                    *guard = Some((window_start, suppressed + 1));
+                    None
+                }
+            }
+        }
+    }
+}
+
+fn enqueue_bounded_gatt_write(
+    tx: &Option<mpsc::Sender<Vec<u8>>>,
+    value: Vec<u8>,
+    drop_gate: &BleDropLogGate,
+    label: &str,
+) -> Result<(), ReqError> {
+    if value.len() > MAX_GATT_PAYLOAD_BYTES {
+        if let Some(suppressed) = drop_gate.record_drop(Instant::now()) {
+            tracing::warn!(
+                "GATT: {} frame is {} bytes (budget {}, {} suppressed); rejecting",
+                label,
+                value.len(),
+                MAX_GATT_PAYLOAD_BYTES,
+                suppressed
+            );
+        }
+        return Err(ReqError::InvalidValueLength);
+    }
+    match tx {
+        Some(sender) => match sender.try_send(value) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                if let Some(suppressed) = drop_gate.record_drop(Instant::now()) {
+                    tracing::warn!(
+                        "GATT: {} queue full (cap={}, {} suppressed), dropping frame",
+                        label,
+                        BLE_WRITE_QUEUE_CAP,
+                        suppressed
+                    );
+                }
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                tracing::debug!("GATT: {} dropped, no receiver", label);
+            }
+        },
+        None => {
+            tracing::debug!("GATT: {} ignored in current transport mode", label);
+        }
+    }
+    Ok(())
+}
 
 /// One paired Server's Ed25519 public key and the signature algorithm it signs
 /// wrapper messages with.
@@ -235,9 +317,9 @@ pub struct BleTransport {
     /// Values and notifiers shared with the GATT callbacks.
     gatt: Arc<GattState>,
     /// Frames the peer wrote to `SERVER_RESPONSE_CHAR_UUID`.
-    response_rx: tokio::sync::Mutex<Option<UnboundedReceiver<Vec<u8>>>>,
+    response_rx: tokio::sync::Mutex<Option<Receiver<Vec<u8>>>>,
     /// Frames the peer wrote to `PAIRING_CHAR_UUID`.
-    pairing_rx: tokio::sync::Mutex<Option<UnboundedReceiver<Vec<u8>>>>,
+    pairing_rx: tokio::sync::Mutex<Option<Receiver<Vec<u8>>>>,
     // Store all connected devices to disconnect them on cancel
     connected_devices: Arc<tokio::sync::Mutex<HashMap<bluer::Address, bluer::Device>>>,
     // Idempotent shutdown flag
@@ -414,12 +496,12 @@ impl BleTransport {
         // writes are dropped instead of queued for a reader that never comes.
         let (response_tx, pairing_tx) = match mode {
             GattMode::Authentication => {
-                let (tx, rx) = mpsc::unbounded_channel();
+                let (tx, rx) = mpsc::channel(BLE_WRITE_QUEUE_CAP);
                 *self.response_rx.lock().await = Some(rx);
                 (Some(tx), None)
             }
             GattMode::Pairing => {
-                let (tx, rx) = mpsc::unbounded_channel();
+                let (tx, rx) = mpsc::channel(BLE_WRITE_QUEUE_CAP);
                 *self.pairing_rx.lock().await = Some(rx);
                 (None, Some(tx))
             }
@@ -465,6 +547,7 @@ impl BleTransport {
         // via GATT Prepare/Execute Long Write sequences.
         let response_adapter = adapter.clone();
         let response_devices = self.connected_devices.clone();
+        let response_drop_gate = Arc::new(BleDropLogGate::new());
         let server_resp_char = Characteristic {
             uuid: server_resp_uuid,
             write: Some(CharacteristicWrite {
@@ -474,27 +557,21 @@ impl BleTransport {
                     let response_tx = response_tx.clone();
                     let adapter = response_adapter.clone();
                     let connected_devices = response_devices.clone();
+                    let drop_gate = response_drop_gate.clone();
                     Box::pin(async move {
                         let addr = req.device_address;
-                        tracing::info!(
+                        tracing::debug!(
                             "GATT: Received server response ({} bytes) from device {}",
                             new_value.len(),
                             addr
                         );
                         track_device(&adapter, &connected_devices, addr).await;
-                        // Hand the frame to `receive_response`; a send error only
-                        // means nobody is waiting any more.
-                        match response_tx {
-                            Some(tx) => {
-                                if tx.send(new_value).is_err() {
-                                    tracing::debug!("GATT: server response dropped, no receiver");
-                                }
-                            }
-                            None => tracing::debug!(
-                                "GATT: server response ignored, transport is in the pairing phase"
-                            ),
-                        }
-                        Ok(())
+                        enqueue_bounded_gatt_write(
+                            &response_tx,
+                            new_value,
+                            &drop_gate,
+                            "server response",
+                        )
                     })
                 })),
                 ..Default::default()
@@ -561,40 +638,30 @@ impl BleTransport {
             write: Some(CharacteristicWrite {
                 write: true,
                 write_without_response: false,
-                method: CharacteristicWriteMethod::Fun(Box::new(move |new_value, req| {
-                    let pairing_tx = pairing_tx.clone();
-                    let adapter = pairing_write_adapter.clone();
-                    let connected_devices = pairing_write_devices.clone();
-                    Box::pin(async move {
-                        let addr = req.device_address;
-                        if new_value.len() > MAX_GATT_PAYLOAD_BYTES {
-                            tracing::warn!(
-                                "GATT: pairing frame from {} is {} bytes, budget is {}; rejecting",
-                                addr,
+                method: CharacteristicWriteMethod::Fun({
+                    let pairing_drop_gate = Arc::new(BleDropLogGate::new());
+                    Box::new(move |new_value, req| {
+                        let pairing_tx = pairing_tx.clone();
+                        let adapter = pairing_write_adapter.clone();
+                        let connected_devices = pairing_write_devices.clone();
+                        let drop_gate = pairing_drop_gate.clone();
+                        Box::pin(async move {
+                            let addr = req.device_address;
+                            tracing::debug!(
+                                "GATT: Received pairing frame ({} bytes) from device {}",
                                 new_value.len(),
-                                MAX_GATT_PAYLOAD_BYTES
+                                addr
                             );
-                            return Err(ReqError::InvalidValueLength);
-                        }
-                        tracing::debug!(
-                            "GATT: Received pairing frame ({} bytes) from device {}",
-                            new_value.len(),
-                            addr
-                        );
-                        track_device(&adapter, &connected_devices, addr).await;
-                        match pairing_tx {
-                            Some(tx) => {
-                                if tx.send(new_value).is_err() {
-                                    tracing::debug!("GATT: pairing frame dropped, no receiver");
-                                }
-                            }
-                            None => tracing::debug!(
-                                "GATT: pairing frame ignored, transport is authenticating"
-                            ),
-                        }
-                        Ok(())
+                            track_device(&adapter, &connected_devices, addr).await;
+                            enqueue_bounded_gatt_write(
+                                &pairing_tx,
+                                new_value,
+                                &drop_gate,
+                                "pairing",
+                            )
+                        })
                     })
-                })),
+                }),
                 ..Default::default()
             }),
             notify: Some(notify_definition(pairing_notifier)),
@@ -899,6 +966,7 @@ impl Transport for BleTransport {
         })?;
 
         let deadline = tokio::time::Instant::now() + timeout;
+        let drop_gate = BleDropLogGate::new();
         tracing::trace!("receive_response started, timeout={:?}", timeout);
 
         loop {
@@ -917,10 +985,13 @@ impl Transport for BleTransport {
             let encrypted_response = match EncryptedPacket::decode(bytes.as_slice()) {
                 Ok(p) => p,
                 Err(e) => {
-                    tracing::warn!(
-                        "Failed to decode response: {}, waiting for other devices",
-                        e
-                    );
+                    if let Some(suppressed) = drop_gate.record_drop(Instant::now()) {
+                        tracing::warn!(
+                            "Failed to decode response ({} suppressed): {}, waiting for other devices",
+                            suppressed,
+                            e
+                        );
+                    }
                     continue;
                 }
             };
@@ -933,11 +1004,14 @@ impl Transport for BleTransport {
                 Ok(wrapper) => wrapper,
                 Err(e) => {
                     // This exact phrase is asserted by scripts/test-e2e.sh.
-                    tracing::warn!(
-                        "Failed to decrypt response packet ({} ciphertext bytes): {}; waiting for other devices",
-                        encrypted_response.ciphertext.len(),
-                        e
-                    );
+                    if let Some(suppressed) = drop_gate.record_drop(Instant::now()) {
+                        tracing::warn!(
+                            "Failed to decrypt response packet ({} ciphertext bytes, {} suppressed): {}; waiting for other devices",
+                            encrypted_response.ciphertext.len(),
+                            suppressed,
+                            e
+                        );
+                    }
                     continue;
                 }
             };
@@ -956,15 +1030,24 @@ impl Transport for BleTransport {
                         break;
                     }
                     Ok(other) => {
-                        tracing::warn!("Unexpected message type {:?}, waiting", other);
+                        if let Some(suppressed) = drop_gate.record_drop(Instant::now()) {
+                            tracing::warn!(
+                                "Unexpected message type {:?} ({} suppressed), waiting",
+                                other,
+                                suppressed
+                            );
+                        }
                     }
                     Err(_) => {}
                 }
             }
             if !accepted {
-                tracing::warn!(
-                    "Response signature did not verify against any paired server; waiting for other devices"
-                );
+                if let Some(suppressed) = drop_gate.record_drop(Instant::now()) {
+                    tracing::warn!(
+                        "Response signature did not verify against any paired server ({} suppressed); waiting for other devices",
+                        suppressed
+                    );
+                }
                 continue;
             }
 
@@ -1090,7 +1173,7 @@ pub struct PairingBleSession {
     adv_handle: Arc<tokio::sync::Mutex<Option<bluer::adv::AdvertisementHandle>>>,
     gatt_handle: Arc<tokio::sync::Mutex<Option<GattRegistration>>>,
     connected_devices: Arc<tokio::sync::Mutex<HashMap<bluer::Address, bluer::Device>>>,
-    rx: UnboundedReceiver<Vec<u8>>,
+    rx: Receiver<Vec<u8>>,
     value: Arc<tokio::sync::Mutex<Vec<u8>>>,
     notifier: Notifier,
 }
@@ -1266,5 +1349,46 @@ mod tests {
             assert!(try_acquire_gatt_owner(GattMode::Pairing).is_err());
             drop(guard);
         }
+    }
+
+    #[test]
+    fn oversized_response_frame_is_refused_and_queue_stays_bounded() {
+        let (tx, mut rx) = mpsc::channel(BLE_WRITE_QUEUE_CAP);
+        let opt_tx = Some(tx);
+        let gate = BleDropLogGate::new();
+
+        // Oversized frame is refused deterministically before queueing.
+        let oversized = vec![0xAA; MAX_GATT_PAYLOAD_BYTES + 1];
+        assert!(matches!(
+            enqueue_bounded_gatt_write(&opt_tx, oversized, &gate, "server response"),
+            Err(ReqError::InvalidValueLength)
+        ));
+        assert!(rx.try_recv().is_err());
+
+        // Flooding beyond BLE_WRITE_QUEUE_CAP drops excess without blocking or growing unboundedly.
+        for i in 0..(BLE_WRITE_QUEUE_CAP + 20) {
+            let frame = vec![i as u8; 16];
+            enqueue_bounded_gatt_write(&opt_tx, frame, &gate, "server response").unwrap();
+        }
+        let mut drained = 0usize;
+        while rx.try_recv().is_ok() {
+            drained += 1;
+        }
+        assert_eq!(drained, BLE_WRITE_QUEUE_CAP);
+    }
+
+    #[test]
+    fn drop_log_gate_emits_at_most_once_per_window() {
+        let gate = BleDropLogGate::new();
+        let t0 = Instant::now();
+        assert_eq!(gate.record_drop(t0), Some(0));
+        for secs in 1..60 {
+            assert_eq!(
+                gate.record_drop(t0 + Duration::from_secs(secs)),
+                None,
+                "drops inside 60s window must be suppressed"
+            );
+        }
+        assert_eq!(gate.record_drop(t0 + BLE_DROP_LOG_WINDOW), Some(59));
     }
 }
