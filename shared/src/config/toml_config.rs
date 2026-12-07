@@ -14,7 +14,7 @@ use std::time::Duration;
 pub const DEFAULT_CONFIG_PATH: &str = "/etc/tapauth/config.toml";
 
 /// Default PAM authentication session timeout in seconds
-const DEFAULT_PAM_TIMEOUT_SECS: u64 = 120;
+pub const DEFAULT_PAM_TIMEOUT_SECS: u64 = 120;
 
 /// The longest PAM authentication deadline a deployment may configure, in seconds.
 ///
@@ -63,7 +63,7 @@ where
 /// module cannot drive (the sequential path — a host the rule table in
 /// `client-pam/src/policy/table.rs` does not classify as threaded), in seconds.
 /// Mirrors the default in the PAM module's `PamConfig` (client-pam).
-const DEFAULT_PAM_GUI_TIMEOUT_SECS: u64 = 30;
+pub const DEFAULT_PAM_GUI_TIMEOUT_SECS: u64 = 30;
 
 /// The PAM service names the module always refuses to take part in: `sshd` is
 /// OpenSSH's compiled-in `PAMServiceName` default, `sshd-session` the name its

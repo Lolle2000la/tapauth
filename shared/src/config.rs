@@ -23,8 +23,8 @@ mod toml_config;
 
 pub use storage::{ensure_secure_directory, get_config_dir, read_secure_file, write_secure_file};
 pub use toml_config::{
-    bounded_pam_timeout, TapAuthConfig, DEFAULT_CONFIG_PATH, DEFAULT_PAM_REFUSED_SERVICES,
-    MAX_PAM_TIMEOUT_SECS,
+    bounded_pam_timeout, TapAuthConfig, DEFAULT_CONFIG_PATH, DEFAULT_PAM_GUI_TIMEOUT_SECS,
+    DEFAULT_PAM_REFUSED_SERVICES, DEFAULT_PAM_TIMEOUT_SECS, MAX_PAM_TIMEOUT_SECS,
 };
 
 use serde::{Deserialize, Serialize};

@@ -450,7 +450,7 @@ fn init_offering_no_supported_algorithm_is_rejected() {
     assert!(desktop.response().is_none());
     assert!(desktop.sas().is_none());
 
-    // An unknown enum value is refused rather than silently dropped from H.
+    // An advertisement naming only unknown ids leaves nothing to negotiate.
     init.supported_symmetric_algorithms = vec![99];
     init.supported_hash_algorithms = vec![HashAlgorithm::Sha256 as i32];
     init.supported_signature_algorithms = vec![SignatureAlgorithm::Ed25519 as i32];
@@ -2095,8 +2095,9 @@ fn mismatched_pairing_psk_diverges_sas_and_rejects_provisioning() {
         .verify_response(&response, &started.client_x25519_public_key)
         .unwrap();
 
-    // Even in the 1-in-10^6 chance of a 6-digit SAS collision, K_c2s differs so
-    // provisioning decryption must fail.
+    // A 1-byte PSK mismatch changes the HKDF input so both SAS and K_c2s diverge,
+    // causing provisioning decryption to fail.
+    assert_ne!(desktop.sas(), phone.sas());
     let confirm = desktop
         .create_confirm_client(&[0x42; 32], "luca", "thinkpad")
         .unwrap();

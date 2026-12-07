@@ -224,7 +224,7 @@ enum PairingAbortReason {
   SESSION_EXPIRED = 5;
 }
 
-// Explicit abort sent by either peer (e.g., user rejected SAS or key mismatch).
+// Explicit abort sent by either peer (e.g., user rejected SAS).
 message PairingAbort {
   PairingAbortReason reason = 1;
   // When K_c2s / K_s2c has been derived, HMAC-SHA256(K_dir, "tapauth-pair-v2-abort" || H || be32(reason))

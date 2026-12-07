@@ -155,17 +155,21 @@ impl ContextField {
 /// Apply `field`'s row to `value`.
 ///
 /// The `which` (budget, and what an over-budget value does) comes from the table;
-/// the `how` of a cut is [`sanitize_context_string`]'s. A [`Overflow::Reject`] field
-/// is passed through verbatim and an [`Overflow::Truncate`] field is sanitized, which
-/// is the asymmetry the table records: a rejected value never reaches the phone, so
-/// there is nothing to make display-safe.
+/// the `how` of a cut or canonicalization is [`sanitize_context_string`]'s. An
+/// [`Overflow::Reject`] field rejects values that exceed `max_bytes` or contain
+/// non-canonical/forbidden characters (control, bidi, zero-width, ANSI escapes, or
+/// unnormalized whitespace) rather than mutating them, while [`Overflow::Truncate`]
+/// sanitizes and truncates within `max_bytes`.
 pub(super) fn bound_context_value(
     field: ContextField,
     value: &str,
 ) -> Result<String, ProtocolError> {
     let policy = field.policy();
     match policy.on_overflow {
-        Overflow::Reject if value.len() > policy.max_bytes => {
+        Overflow::Reject
+            if value.len() > policy.max_bytes
+                || sanitize_context_string(value, policy.max_bytes) != value =>
+        {
             Err(ProtocolError::InvalidMessageFormat)
         }
         Overflow::Reject => Ok(value.to_string()),
@@ -703,6 +707,31 @@ mod property_tests {
                 "re-sanitizing {:?} to {} bytes changed it",
                 input,
                 max_bytes
+            );
+        }
+    }
+
+    #[test]
+    fn bound_context_value_rejects_unsanitizable_username() {
+        use super::{bound_context_value, ContextField, ProtocolError};
+        assert_eq!(
+            bound_context_value(ContextField::Username, "alice").unwrap(),
+            "alice"
+        );
+        for bad in [
+            "alice\nbob",
+            "alice\x1b[31mbob",
+            "alice\u{200B}bob",
+            "alice\u{202E}bob",
+            " alice",
+        ] {
+            assert!(
+                matches!(
+                    bound_context_value(ContextField::Username, bad),
+                    Err(ProtocolError::InvalidMessageFormat)
+                ),
+                "expected InvalidMessageFormat for username {:?}",
+                bad
             );
         }
     }

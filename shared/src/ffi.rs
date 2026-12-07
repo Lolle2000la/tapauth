@@ -691,9 +691,10 @@ pub fn pairing_packet_session_id(packet_bytes: Vec<u8>) -> Result<Vec<u8>, Tapau
 /// therefore no stale-handle or double-free case to represent or to guard against.
 ///
 /// Dropping the last reference zeroizes the keys: [`Drop`] concludes the session
-/// first, and the session's fields are `SecretBox` (`Ed_S`, `x_S`) and `Zeroizing`
-/// (`K_c2s`, `K_s2c`) values, with the transcript hash a plain array inside the
-/// session struct.
+/// first, and the live session's secret fields are `Ed25519KeyPair`/`X25519KeyPair`
+/// (`SecretBox`-backed), `Option<Zeroizing<[u8; 32]>>` (`pairing_psk`,
+/// `transcript_hash`), and `Option<PairingSessionKeys>` (`K_c2s`, `K_s2c`, zeroized
+/// on drop).
 #[derive(uniffi::Object)]
 pub struct PairingSession {
     /// The protocol state machine, guarded so `&self` methods can take `&mut` access.

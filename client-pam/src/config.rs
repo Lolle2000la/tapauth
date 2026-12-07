@@ -7,8 +7,6 @@ use std::fs;
 use std::path::Path;
 
 const DEFAULT_CONFIG_PATH: &str = "/etc/tapauth/config.toml";
-const DEFAULT_PAM_TIMEOUT_SECS: u64 = 120;
-const DEFAULT_PAM_GUI_TIMEOUT_SECS: u64 = 30;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
@@ -40,8 +38,8 @@ pub struct PamConfig {
 impl Default for PamConfig {
     fn default() -> Self {
         Self {
-            pam_operation_timeout_secs: DEFAULT_PAM_TIMEOUT_SECS,
-            pam_gui_timeout_secs: DEFAULT_PAM_GUI_TIMEOUT_SECS,
+            pam_operation_timeout_secs: shared::config::DEFAULT_PAM_TIMEOUT_SECS,
+            pam_gui_timeout_secs: shared::config::DEFAULT_PAM_GUI_TIMEOUT_SECS,
             pam_refused_services: shared::config::DEFAULT_PAM_REFUSED_SERVICES
                 .iter()
                 .map(|name| (*name).to_owned())
