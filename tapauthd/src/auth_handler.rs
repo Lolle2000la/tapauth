@@ -87,7 +87,7 @@ struct AwaitAuthParams<'a, B: Transport, U: Transport> {
     ble_transport: &'a Option<Arc<B>>,
     udp_transport: &'a Arc<U>,
     cancel_packet: &'a EncryptedPacket,
-    timeout_duration: Duration,
+    deadline: tokio::time::Instant,
 }
 
 /// How long the `GrantConfirmation` task may hold the concluding transport
@@ -110,10 +110,13 @@ enum WinningTransport {
 
 /// What the *losing* transports still have to do once a session has concluded.
 ///
-/// Pure data so the policy can be tested without a transport. The invariant
-/// every consumer relies on: the transport that concluded the session is never
-/// cancelled or released from here — its acknowledgement is still in flight, and
-/// [`AuthSession::send_confirmation_background`] owns its teardown.
+/// Pure data so the policy can be tested without a transport. On a **grant**,
+/// the transport that concluded the session is never cancelled or released from
+/// here — its acknowledgement is still in flight, and
+/// [`AuthSession::send_confirmation_background`] owns its teardown. On a
+/// **denial**, the BLE winner still keeps its link until its denial ack is
+/// sent, while UDP still multicasts `AuthenticationCancel` to dismiss any
+/// other prompted phones.
 #[cfg(feature = "ble")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Teardown {
@@ -616,6 +619,12 @@ impl AuthSession {
             self.username
         );
 
+        // Compute the overall attempt deadline before firewall / BlueZ setup so
+        // a wedged D-Bus or iptables call cannot outlive the PAM budget.
+        let daemon_timeout = shared::config::TapAuthConfig::load().pam_operation_timeout_secs;
+        let timeout_duration = clamp_pam_timeout(timeout_seconds, daemon_timeout);
+        let deadline = tokio::time::Instant::now() + timeout_duration;
+
         // Open firewall port for the duration of this authentication attempt.
         // The guard auto-closes the port when dropped (i.e. when auth finishes,
         // times out, or is cancelled), keeping the port closed when idle.
@@ -628,23 +637,33 @@ impl AuthSession {
             }
         };
         let _fw_guard = if self.transports.network {
-            match tokio::task::spawn_blocking(move || FirewallGuard::new(port, FwProtocol::Udp))
-                .await
+            match tokio::time::timeout_at(
+                deadline,
+                tokio::task::spawn_blocking(move || FirewallGuard::new(port, FwProtocol::Udp)),
+            )
+            .await
             {
-                Ok(Ok(g)) => Some(g),
-                Ok(Err(e)) => {
+                Ok(Ok(Ok(g))) => Some(g),
+                Ok(Ok(Err(e))) => {
                     tracing::warn!(
                         "Failed to open firewall port for auth (continuing anyway): {}",
                         e
                     );
                     None
                 }
-                Err(e) => {
+                Ok(Err(e)) => {
                     tracing::warn!(
                         "Failed to join firewall port opening task (continuing anyway): {}",
                         e
                     );
                     None
+                }
+                Err(_) => {
+                    tracing::warn!("Timed out opening firewall port for auth");
+                    return Ok(self.response(
+                        ipc::PamOutcome::Timeout,
+                        "Authentication timeout".to_string(),
+                    ));
                 }
             }
         } else {
@@ -683,13 +702,7 @@ impl AuthSession {
             &wrapper,
         )?;
 
-        // Run authentication with bounded deadline (clamped to daemon configuration)
-        let daemon_timeout = shared::config::TapAuthConfig::load().pam_operation_timeout_secs;
-        let timeout_duration = clamp_pam_timeout(timeout_seconds, daemon_timeout);
-
-        let auth_result = self
-            .try_parallel_authentication(&packet, timeout_duration)
-            .await;
+        let auth_result = self.try_parallel_authentication(&packet, deadline).await;
 
         match auth_result {
             Ok(()) => Ok(self.response(
@@ -727,7 +740,7 @@ impl AuthSession {
     async fn try_parallel_authentication(
         &mut self,
         packet: &EncryptedPacket,
-        timeout_duration: Duration,
+        deadline: tokio::time::Instant,
     ) -> Result<(), AuthHandlerError> {
         let temporal_id = generate_current_ble_temporal_identifier_with_alg(
             self.state
@@ -739,8 +752,11 @@ impl AuthSession {
 
         tracing::info!("Starting parallel discovery over UDP and BLE");
 
-        // Initialize transports
-        let (udp_transport, ble_transport) = self.initialize_transports(temporal_id).await?;
+        // Initialize transports bounded by the overall attempt deadline.
+        let (udp_transport, ble_transport) =
+            tokio::time::timeout_at(deadline, self.initialize_transports(temporal_id))
+                .await
+                .map_err(|_| AuthHandlerError::Timeout)??;
 
         // Setup cancellation mechanism
         let (cancel_tx, cancel_rx) = oneshot::channel();
@@ -755,7 +771,7 @@ impl AuthSession {
             packet,
             cancel_rx,
             &cancel_packet,
-            timeout_duration,
+            deadline,
         )
         .await
     }
@@ -771,7 +787,7 @@ impl AuthSession {
         packet: &EncryptedPacket,
         cancel_rx: oneshot::Receiver<()>,
         cancel_packet: &EncryptedPacket,
-        timeout_duration: Duration,
+        deadline: tokio::time::Instant,
     ) -> Result<(), AuthHandlerError> {
         // Spawn authentication tasks
         let (ble_handle, udp_handle) = self.spawn_auth_tasks(ble_transport, udp_transport, packet);
@@ -789,7 +805,7 @@ impl AuthSession {
             ble_transport,
             udp_transport,
             cancel_packet,
-            timeout_duration,
+            deadline,
         })
         .await
     }
@@ -962,7 +978,7 @@ impl AuthSession {
             ble_transport,
             udp_transport,
             cancel_packet,
-            timeout_duration,
+            deadline,
         } = params;
 
         // Non-terminal transport failures (disabled by configuration, timeouts,
@@ -970,8 +986,8 @@ impl AuthSession {
         // cancel and deadline branches live throughout.
         let mut ble_failed = false;
         let mut udp_failed = false;
-        let deadline = tokio::time::sleep(timeout_duration);
-        tokio::pin!(deadline);
+        let deadline_sleep = tokio::time::sleep_until(deadline);
+        tokio::pin!(deadline_sleep);
 
         loop {
             if ble_failed && udp_failed {
@@ -980,7 +996,7 @@ impl AuthSession {
                 return Err(AuthHandlerError::Denied);
             }
             tokio::select! {
-                _ = &mut deadline => {
+                _ = &mut deadline_sleep => {
                     ble_abort.abort();
                     udp_abort.abort();
                     let _ = ble_handle.await;
@@ -1220,7 +1236,7 @@ impl AuthSession {
     async fn try_parallel_authentication(
         &mut self,
         packet: &EncryptedPacket,
-        timeout_duration: Duration,
+        deadline: tokio::time::Instant,
     ) -> Result<(), AuthHandlerError> {
         let toml_config = shared::config::TapAuthConfig::load();
         let transport = UdpTransport::from_dispatcher(
@@ -1231,8 +1247,8 @@ impl AuthSession {
         let transport_arc = Arc::new(transport);
         let run = Arc::new(self.run_params());
         let cancel_packet = self.create_cancel_packet()?;
-        let result = match tokio::time::timeout(
-            timeout_duration,
+        let result = match tokio::time::timeout_at(
+            deadline,
             Self::authenticate_with_transport(transport_arc.clone(), packet, run),
         )
         .await
@@ -2899,7 +2915,7 @@ pub(crate) mod tests {
                 &req1,
                 cancel_rx1,
                 &cancel1,
-                Duration::from_millis(20),
+                tokio::time::Instant::now() + Duration::from_millis(20),
             )
             .await;
         assert!(matches!(res1, Err(AuthHandlerError::Timeout)));
@@ -2946,7 +2962,7 @@ pub(crate) mod tests {
                 &req1,
                 cancel_rx2,
                 &cancel2,
-                Duration::from_secs(2),
+                tokio::time::Instant::now() + Duration::from_secs(2),
             )
             .await;
         assert!(

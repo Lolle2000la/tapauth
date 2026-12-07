@@ -1761,19 +1761,30 @@ impl PairingLink {
             };
         }
 
-        let transport = match BleTransport::new_for_pairing().await {
-            Ok(transport) => transport,
-            Err(e) => {
-                tracing::warn!("Failed to set up BLE for pairing: {}", e);
-                return Self {
-                    session: None,
-                    closed: false,
-                };
-            }
-        };
+        const BLE_SETUP_TIMEOUT: Duration = Duration::from_secs(10);
 
-        match transport.start_pairing(pairing_adv_id).await {
-            Ok(session) => {
+        let transport =
+            match tokio::time::timeout(BLE_SETUP_TIMEOUT, BleTransport::new_for_pairing()).await {
+                Ok(Ok(transport)) => transport,
+                Ok(Err(e)) => {
+                    tracing::warn!("Failed to set up BLE for pairing: {}", e);
+                    return Self {
+                        session: None,
+                        closed: false,
+                    };
+                }
+                Err(_) => {
+                    tracing::warn!("Timed out setting up BLE for pairing");
+                    return Self {
+                        session: None,
+                        closed: false,
+                    };
+                }
+            };
+
+        match tokio::time::timeout(BLE_SETUP_TIMEOUT, transport.start_pairing(pairing_adv_id)).await
+        {
+            Ok(Ok(session)) => {
                 tracing::info!(
                     "Pairing BLE advertisement started (adv_id {})",
                     hex::encode(pairing_adv_id)
@@ -1783,7 +1794,7 @@ impl PairingLink {
                     closed: false,
                 }
             }
-            Err(e) => {
+            Ok(Err(e)) => {
                 // The dominant cause here is a busy `SERVICE_UUID` (an
                 // authentication GATT application was live), which the transport
                 // refuses by design rather than registering a shadowed service.
@@ -1791,6 +1802,16 @@ impl PairingLink {
                     "Failed to start the pairing BLE advertisement (adv_id {}: {})",
                     hex::encode(pairing_adv_id),
                     e
+                );
+                Self {
+                    session: None,
+                    closed: false,
+                }
+            }
+            Err(_) => {
+                tracing::warn!(
+                    "Timed out starting the pairing BLE advertisement (adv_id {})",
+                    hex::encode(pairing_adv_id)
                 );
                 Self {
                     session: None,

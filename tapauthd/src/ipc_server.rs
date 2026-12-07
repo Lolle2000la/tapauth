@@ -32,29 +32,35 @@ pub(crate) struct RecentAuthRequest {
     timestamp: Instant,
 }
 
-const MAX_CONCURRENT_ATTEMPTS_PER_UID: usize = 4;
+const MAX_CONCURRENT_ATTEMPTS_PER_LOGIN_UID: usize = 4;
+const MAX_CONCURRENT_ATTEMPTS_GLOBAL: usize = 16;
 
 struct UidAttemptGuard {
-    uid: u32,
+    bucket_key: u32,
     active: Arc<std::sync::Mutex<HashMap<u32, usize>>>,
 }
 
 impl UidAttemptGuard {
     fn try_acquire(
         active: Arc<std::sync::Mutex<HashMap<u32, usize>>>,
-        uid: u32,
-        limit: usize,
+        bucket_key: u32,
+        per_bucket_limit: usize,
+        global_limit: usize,
     ) -> Option<Self> {
         let mut guard = active
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let count = guard.entry(uid).or_insert(0);
-        if *count >= limit {
+        let total: usize = guard.values().sum();
+        if total >= global_limit {
+            return None;
+        }
+        let count = guard.entry(bucket_key).or_insert(0);
+        if *count >= per_bucket_limit {
             return None;
         }
         *count += 1;
         drop(guard);
-        Some(Self { uid, active })
+        Some(Self { bucket_key, active })
     }
 }
 
@@ -64,10 +70,10 @@ impl Drop for UidAttemptGuard {
             .active
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(count) = guard.get_mut(&self.uid) {
+        if let Some(count) = guard.get_mut(&self.bucket_key) {
             *count = count.saturating_sub(1);
             if *count == 0 {
-                guard.remove(&self.uid);
+                guard.remove(&self.bucket_key);
             }
         }
     }
@@ -77,7 +83,7 @@ impl Drop for UidAttemptGuard {
 pub(crate) struct ServerState {
     pub(crate) daemon: RwLock<Arc<DaemonState>>,
     pub(crate) cancel_registry: Arc<Mutex<HashMap<String, oneshot::Sender<()>>>>,
-    pub(crate) recent_requests: Arc<Mutex<HashMap<String, RecentAuthRequest>>>,
+    pub(crate) recent_requests: Arc<Mutex<HashMap<(u32, String), RecentAuthRequest>>>,
     pub(crate) pending_pairing: Arc<Mutex<Option<PairingState>>>,
     pub(crate) mutation_lock: Arc<Mutex<()>>,
     pub(crate) active_uid_attempts: Arc<std::sync::Mutex<HashMap<u32, usize>>>,
@@ -210,25 +216,52 @@ async fn handle_pam_authenticate(
     caller_pid: i32,
     caller_uid: u32,
 ) -> ipc::PamAuthenticateResponse {
+    let bucket_key = crate::peer_identity::attempt_bucket_key(caller_pid, caller_uid);
+
+    let Some(_uid_guard) = UidAttemptGuard::try_acquire(
+        server_state.active_uid_attempts.clone(),
+        bucket_key,
+        MAX_CONCURRENT_ATTEMPTS_PER_LOGIN_UID,
+        MAX_CONCURRENT_ATTEMPTS_GLOBAL,
+    ) else {
+        tracing::warn!(
+            "Attempt bucket {} (caller UID {}) exceeded concurrent authentication limit (per-bucket {}, global {})",
+            bucket_key,
+            caller_uid,
+            MAX_CONCURRENT_ATTEMPTS_PER_LOGIN_UID,
+            MAX_CONCURRENT_ATTEMPTS_GLOBAL
+        );
+        return ipc::PamAuthenticateResponse {
+            outcome: ipc::PamOutcome::Ignore as i32,
+            detail: format!(
+                "Too many concurrent authentication attempts (limit {})",
+                MAX_CONCURRENT_ATTEMPTS_PER_LOGIN_UID
+            ),
+            challenge: Vec::new(),
+        };
+    };
+
     const DEDUP_WINDOW: Duration = Duration::from_secs(1);
     let now = Instant::now();
+    let dedup_key = (bucket_key, req.username.clone());
     let mut recent_requests = server_state.recent_requests.lock().await;
 
     recent_requests.retain(|_, entry| now.duration_since(entry.timestamp) < Duration::from_secs(2));
 
     let is_duplicate = recent_requests
-        .get(&req.username)
+        .get(&dedup_key)
         .map(|r| now.duration_since(r.timestamp) < DEDUP_WINDOW)
         .unwrap_or(false);
 
     if is_duplicate {
         let elapsed_ms = recent_requests
-            .get(&req.username)
+            .get(&dedup_key)
             .map(|r| now.duration_since(r.timestamp).as_millis())
             .unwrap_or(0);
         tracing::warn!(
-            "Duplicate authentication request for user '{}' within {}ms - ignoring",
+            "Duplicate authentication request for user '{}' (bucket {}) within {}ms - ignoring",
             req.username,
+            bucket_key,
             elapsed_ms
         );
         return ipc::PamAuthenticateResponse {
@@ -238,28 +271,8 @@ async fn handle_pam_authenticate(
         };
     }
 
-    recent_requests.insert(req.username.clone(), RecentAuthRequest { timestamp: now });
+    recent_requests.insert(dedup_key, RecentAuthRequest { timestamp: now });
     drop(recent_requests);
-
-    let Some(_uid_guard) = UidAttemptGuard::try_acquire(
-        server_state.active_uid_attempts.clone(),
-        caller_uid,
-        MAX_CONCURRENT_ATTEMPTS_PER_UID,
-    ) else {
-        tracing::warn!(
-            "UID {} exceeded max concurrent authentication attempts ({})",
-            caller_uid,
-            MAX_CONCURRENT_ATTEMPTS_PER_UID
-        );
-        return ipc::PamAuthenticateResponse {
-            outcome: ipc::PamOutcome::Ignore as i32,
-            detail: format!(
-                "Too many concurrent authentication attempts (limit {})",
-                MAX_CONCURRENT_ATTEMPTS_PER_UID
-            ),
-            challenge: Vec::new(),
-        };
-    };
 
     // Resolve the display context from the kernel's view of the caller now: the
     // process may be gone by the time the Server answers. The self-reported
@@ -656,16 +669,30 @@ mod tests {
         let uid = 1000u32;
 
         let mut held = Vec::new();
-        for _ in 0..MAX_CONCURRENT_ATTEMPTS_PER_UID {
+        for _ in 0..MAX_CONCURRENT_ATTEMPTS_PER_LOGIN_UID {
             held.push(
                 UidAttemptGuard::try_acquire(
                     state.active_uid_attempts.clone(),
                     uid,
-                    MAX_CONCURRENT_ATTEMPTS_PER_UID,
+                    MAX_CONCURRENT_ATTEMPTS_PER_LOGIN_UID,
+                    MAX_CONCURRENT_ATTEMPTS_GLOBAL,
                 )
                 .expect("slots up to cap must succeed"),
             );
         }
+
+        // Another bucket must not be starved by the first bucket hitting its per-bucket cap.
+        let other_bucket_guard = UidAttemptGuard::try_acquire(
+            state.active_uid_attempts.clone(),
+            uid + 1,
+            MAX_CONCURRENT_ATTEMPTS_PER_LOGIN_UID,
+            MAX_CONCURRENT_ATTEMPTS_GLOBAL,
+        );
+        assert!(
+            other_bucket_guard.is_some(),
+            "distinct loginuid bucket must stay independent"
+        );
+        drop(other_bucket_guard);
 
         let req = ipc::PamAuthenticateRequest {
             username: "alice".to_string(),
@@ -683,6 +710,10 @@ mod tests {
             "unexpected detail: {:?}",
             resp.detail
         );
+        assert!(
+            state.recent_requests.lock().await.is_empty(),
+            "cap-rejected request must not poison recent_requests dedup"
+        );
 
         // Dropping one slot must allow the next acquisition immediately.
         held.pop();
@@ -690,10 +721,37 @@ mod tests {
             UidAttemptGuard::try_acquire(
                 state.active_uid_attempts.clone(),
                 uid,
-                MAX_CONCURRENT_ATTEMPTS_PER_UID,
+                MAX_CONCURRENT_ATTEMPTS_PER_LOGIN_UID,
+                MAX_CONCURRENT_ATTEMPTS_GLOBAL,
             )
             .is_some(),
             "releasing a slot must permit a new attempt"
+        );
+
+        // Global cap holds across distinct buckets.
+        held.clear();
+        let mut global_held = Vec::new();
+        for i in 0..MAX_CONCURRENT_ATTEMPTS_GLOBAL {
+            let bucket = 2000 + (i as u32);
+            global_held.push(
+                UidAttemptGuard::try_acquire(
+                    state.active_uid_attempts.clone(),
+                    bucket,
+                    MAX_CONCURRENT_ATTEMPTS_PER_LOGIN_UID,
+                    MAX_CONCURRENT_ATTEMPTS_GLOBAL,
+                )
+                .expect("slots up to global ceiling must succeed"),
+            );
+        }
+        assert!(
+            UidAttemptGuard::try_acquire(
+                state.active_uid_attempts.clone(),
+                9999,
+                MAX_CONCURRENT_ATTEMPTS_PER_LOGIN_UID,
+                MAX_CONCURRENT_ATTEMPTS_GLOBAL,
+            )
+            .is_none(),
+            "global ceiling must refuse excess attempts even for a fresh bucket"
         );
     }
 }

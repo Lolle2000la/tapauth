@@ -393,14 +393,17 @@ impl BleTransport {
 
     /// Create the BlueZ session, pick the first adapter and make sure it is on.
     async fn connect_adapter() -> Result<bluer::Adapter, AuthError> {
+        const BLUEZ_CALL_TIMEOUT: Duration = Duration::from_secs(5);
+
         tracing::trace!("BleTransport - initializing BlueZ session");
-        let session = bluer::Session::new()
+        let session = tokio::time::timeout(BLUEZ_CALL_TIMEOUT, bluer::Session::new())
             .await
+            .map_err(|_| AuthError::BleError("Timed out creating BlueZ session".to_string()))?
             .map_err(|e| AuthError::BleError(format!("Failed to create BlueZ session: {}", e)))?;
 
-        let adapter_names = session
-            .adapter_names()
+        let adapter_names = tokio::time::timeout(BLUEZ_CALL_TIMEOUT, session.adapter_names())
             .await
+            .map_err(|_| AuthError::BleError("Timed out listing BlueZ adapters".to_string()))?
             .map_err(|e| AuthError::BleError(format!("Failed to get adapter names: {}", e)))?;
 
         let adapter_name = adapter_names
@@ -412,36 +415,66 @@ impl BleTransport {
             .map_err(|e| AuthError::BleError(format!("Failed to get adapter: {}", e)))?;
 
         // Ensure adapter is powered on; attempt to power it if not.
-        match adapter.is_powered().await {
-            Ok(true) => tracing::trace!("Adapter already powered"),
-            Ok(false) => {
+        match tokio::time::timeout(Duration::from_secs(5), adapter.is_powered()).await {
+            Ok(Ok(true)) => tracing::trace!("Adapter already powered"),
+            Ok(Ok(false)) => {
                 tracing::info!("Bluetooth adapter is off; attempting to power it on");
-                if let Err(e) = adapter.set_powered(true).await {
-                    tracing::warn!(
-                        "Failed to power on Bluetooth adapter ({}); falling back to UDP",
-                        e
-                    );
-                    return Err(AuthError::BleError(
-                        "Bluetooth adapter not powered".to_string(),
-                    ));
-                } else {
-                    tracing::info!("Bluetooth adapter powered on successfully");
+                match tokio::time::timeout(Duration::from_secs(5), adapter.set_powered(true)).await
+                {
+                    Ok(Ok(())) => tracing::info!("Bluetooth adapter powered on successfully"),
+                    Ok(Err(e)) => {
+                        tracing::warn!(
+                            "Failed to power on Bluetooth adapter ({}); falling back to UDP",
+                            e
+                        );
+                        return Err(AuthError::BleError(
+                            "Bluetooth adapter not powered".to_string(),
+                        ));
+                    }
+                    Err(_) => {
+                        tracing::warn!(
+                            "Timed out powering on Bluetooth adapter; falling back to UDP"
+                        );
+                        return Err(AuthError::BleError(
+                            "Bluetooth adapter power-on timed out".to_string(),
+                        ));
+                    }
                 }
             }
-            Err(e) => {
+            Ok(Err(e)) => {
                 tracing::warn!(
                     "Failed to query adapter power state ({}); attempting to power on",
                     e
                 );
-                if let Err(e2) = adapter.set_powered(true).await {
-                    tracing::warn!(
-                        "Failed to power on Bluetooth adapter after query error ({}); falling back to UDP",
-                        e2
-                    );
-                    return Err(AuthError::BleError(
-                        "Bluetooth adapter not powered".to_string(),
-                    ));
+                match tokio::time::timeout(Duration::from_secs(5), adapter.set_powered(true)).await
+                {
+                    Ok(Ok(())) => tracing::info!("Bluetooth adapter powered on successfully"),
+                    Ok(Err(e2)) => {
+                        tracing::warn!(
+                            "Failed to power on Bluetooth adapter after query error ({}); falling back to UDP",
+                            e2
+                        );
+                        return Err(AuthError::BleError(
+                            "Bluetooth adapter not powered".to_string(),
+                        ));
+                    }
+                    Err(_) => {
+                        tracing::warn!(
+                            "Timed out powering on Bluetooth adapter; falling back to UDP"
+                        );
+                        return Err(AuthError::BleError(
+                            "Bluetooth adapter power-on timed out".to_string(),
+                        ));
+                    }
                 }
+            }
+            Err(_) => {
+                tracing::warn!(
+                    "Timed out querying Bluetooth adapter power state; falling back to UDP"
+                );
+                return Err(AuthError::BleError(
+                    "Bluetooth adapter query timed out".to_string(),
+                ));
             }
         }
 
