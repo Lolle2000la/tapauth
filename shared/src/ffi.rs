@@ -426,26 +426,63 @@ pub fn parse_and_verify_auth_cancel(
     .to_vec())
 }
 
-/// Name the payload type of a serialized `WrapperMessage`, for dispatch only.
+/// Payload type of a `WrapperMessage`, used for typed UniFFI dispatch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum WrapperPayloadType {
+    AuthRequest,
+    AuthGrant,
+    AuthDenial,
+    GrantConfirmation,
+    AuthCancel,
+}
+
+/// Pairing abort reason sent across the UniFFI boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum AbortReason {
+    UserRejectedSas,
+    UnsupportedAlgorithm,
+    ProtocolError,
+    SessionExpired,
+}
+
+impl From<AbortReason> for crate::protocol::pb::PairingAbortReason {
+    fn from(reason: AbortReason) -> Self {
+        match reason {
+            AbortReason::UserRejectedSas => Self::UserRejectedSas,
+            AbortReason::UnsupportedAlgorithm => Self::UnsupportedAlgorithm,
+            AbortReason::ProtocolError => Self::ProtocolError,
+            AbortReason::SessionExpired => Self::SessionExpired,
+        }
+    }
+}
+
+/// Identify the payload type of a serialized `WrapperMessage`, for dispatch only.
 ///
-/// The returned name is **not** authenticated; Kotlin uses it solely to choose which
+/// The returned variant is **not** authenticated; Kotlin uses it solely to choose which
 /// verifying parse entry point to call next, and that entry point re-checks the
 /// signature and the payload type.
-///
-/// ## Returns
-///
-/// `"AUTH_REQUEST"`, `"AUTH_GRANT"`, `"AUTH_DENIAL"`, `"GRANT_CONFIRMATION"`,
-/// `"AUTH_CANCEL"`, or `None` for an `UNSPECIFIED` payload type.
 ///
 /// ## Errors
 ///
 /// - [`TapauthError::Io`]: `wrapper_message_bytes` is not a decodable
 ///   `WrapperMessage`
+/// - [`TapauthError::Argument`]: `payload_type` is `UNSPECIFIED` or an unknown wire id
 #[uniffi::export]
 pub fn determine_message_type(
     wrapper_message_bytes: Vec<u8>,
-) -> Result<Option<String>, TapauthError> {
-    Ok(ops::message_type_name(&wrapper_message_bytes)?.map(str::to_string))
+) -> Result<WrapperPayloadType, TapauthError> {
+    match ops::message_payload_type(&wrapper_message_bytes)? {
+        crate::protocol::pb::PayloadType::AuthRequest => Ok(WrapperPayloadType::AuthRequest),
+        crate::protocol::pb::PayloadType::AuthGrant => Ok(WrapperPayloadType::AuthGrant),
+        crate::protocol::pb::PayloadType::AuthDenial => Ok(WrapperPayloadType::AuthDenial),
+        crate::protocol::pb::PayloadType::GrantConfirmation => {
+            Ok(WrapperPayloadType::GrantConfirmation)
+        }
+        crate::protocol::pb::PayloadType::AuthCancel => Ok(WrapperPayloadType::AuthCancel),
+        crate::protocol::pb::PayloadType::Unspecified => Err(TapauthError::Argument {
+            detail: "unspecified payload type".to_string(),
+        }),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -845,17 +882,15 @@ impl PairingSession {
     ///
     /// ## Arguments
     ///
-    /// * `reason` - `PairingAbortReason` id (1 = USER_REJECTED_SAS,
-    ///   3 = UNSUPPORTED_ALGORITHM, 4 = PROTOCOL_ERROR, 5 = SESSION_EXPIRED; tag 2 reserved)
+    /// * `reason` - Typed [`AbortReason`]
     ///
     /// ## Errors
     ///
-    /// - [`TapauthError::Argument`]: unknown reason id
     /// - [`TapauthError::State`]: the session already concluded, the packet cannot
     ///   be encoded, or the session lock is poisoned
-    pub fn create_abort(&self, reason: i32) -> Result<Vec<u8>, TapauthError> {
+    pub fn create_abort(&self, reason: AbortReason) -> Result<Vec<u8>, TapauthError> {
         self.with(|session| {
-            let frame = ops::pairing_create_abort(session, reason)?;
+            let frame = ops::pairing_create_abort(session, reason.into())?;
             // Terminal: nothing follows a cancellation.
             Self::conclude_locked(session);
             Ok(frame)
@@ -1915,12 +1950,14 @@ mod tests {
     #[test]
     fn determine_message_type_names_the_signed_payload() {
         for (payload_type, expected) in [
-            (PayloadType::AuthRequest, Some("AUTH_REQUEST")),
-            (PayloadType::AuthGrant, Some("AUTH_GRANT")),
-            (PayloadType::AuthDenial, Some("AUTH_DENIAL")),
-            (PayloadType::GrantConfirmation, Some("GRANT_CONFIRMATION")),
-            (PayloadType::AuthCancel, Some("AUTH_CANCEL")),
-            (PayloadType::Unspecified, None),
+            (PayloadType::AuthRequest, WrapperPayloadType::AuthRequest),
+            (PayloadType::AuthGrant, WrapperPayloadType::AuthGrant),
+            (PayloadType::AuthDenial, WrapperPayloadType::AuthDenial),
+            (
+                PayloadType::GrantConfirmation,
+                WrapperPayloadType::GrantConfirmation,
+            ),
+            (PayloadType::AuthCancel, WrapperPayloadType::AuthCancel),
         ] {
             let wrapper = WrapperMessage {
                 version: PROTOCOL_VERSION_V2,
@@ -1931,9 +1968,23 @@ mod tests {
             };
             assert_eq!(
                 determine_message_type(wrapper.encode_to_vec()).unwrap(),
-                expected.map(str::to_string),
+                expected,
                 "{payload_type:?}"
             );
+        }
+
+        for invalid_id in [PayloadType::Unspecified as i32, 99] {
+            let wrapper = WrapperMessage {
+                version: PROTOCOL_VERSION_V2,
+                signature_algorithm: ED25519,
+                payload_type: invalid_id,
+                payload: Vec::new(),
+                signature: Vec::new(),
+            };
+            assert!(matches!(
+                determine_message_type(wrapper.encode_to_vec()),
+                Err(TapauthError::Argument { .. })
+            ));
         }
 
         assert!(matches!(
@@ -2099,7 +2150,7 @@ mod tests {
 
         // An abort is what ends the session, and it is still available until then.
         assert!(session
-            .create_abort(PairingAbortReason::UserRejectedSas as i32)
+            .create_abort(AbortReason::UserRejectedSas)
             .is_ok());
         assert!(matches!(
             session.create_init(),
@@ -2488,7 +2539,7 @@ mod tests {
         // so nothing else may run on it afterwards.
         let phone_abort = match decode_pairing_packet(
             &session
-                .create_abort(PairingAbortReason::UserRejectedSas as i32)
+                .create_abort(AbortReason::UserRejectedSas)
                 .unwrap(),
         )
         .unwrap()
@@ -2520,7 +2571,7 @@ mod tests {
 
         match decode_pairing_packet(
             &session
-                .create_abort(PairingAbortReason::SessionExpired as i32)
+                .create_abort(AbortReason::SessionExpired)
                 .unwrap(),
         )
         .unwrap()
@@ -2536,7 +2587,7 @@ mod tests {
         // The abort concluded the session: a second one, or any other protocol
         // operation, reports the terminal state instead of running on.
         assert!(matches!(
-            session.create_abort(PairingAbortReason::UserRejectedSas as i32),
+            session.create_abort(AbortReason::UserRejectedSas),
             Err(TapauthError::State { detail }) if detail.contains("concluded")
         ));
         assert!(matches!(
@@ -2546,13 +2597,6 @@ mod tests {
         assert!(matches!(
             session.create_init(),
             Err(TapauthError::State { detail }) if detail.contains("concluded")
-        ));
-
-        // An unknown reason id is a caller error, and it is resolved before the
-        // session is touched, so even a concluded session reports it as such.
-        assert!(matches!(
-            session.create_abort(99),
-            Err(TapauthError::Argument { .. })
         ));
     }
 

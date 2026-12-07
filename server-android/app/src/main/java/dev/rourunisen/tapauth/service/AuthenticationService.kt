@@ -18,6 +18,7 @@ import android.util.Log
 import androidx.core.app.ActivityCompat
 import dev.rourunisen.tapauth.TapAuthApplication
 import dev.rourunisen.tapauth.crypto.TapauthException
+import dev.rourunisen.tapauth.crypto.WrapperPayloadType
 import dev.rourunisen.tapauth.crypto.createDenialWrapperMessage
 import dev.rourunisen.tapauth.crypto.createGrantWrapperMessage
 import dev.rourunisen.tapauth.crypto.decryptEncryptedPacket
@@ -580,7 +581,7 @@ class AuthenticationService : Service() {
             // The WrapperMessage has a oneof field for different message types
             val messageType =
                 try {
-                    determineMessageType(wrapperMessage)
+                    determineWrapperMessageType(wrapperMessage)
                 } catch (e: Exception) {
                     Log.e(TAG, "Failed to determine message type", e)
                     return
@@ -588,31 +589,25 @@ class AuthenticationService : Service() {
 
             Log.d(TAG, "Message type: $messageType")
 
-            // Route to appropriate handler
+            // Route to appropriate handler (exhaustive over WrapperPayloadType; no else fallback).
             when (messageType) {
-                MessageType.AUTH_REQUEST -> {
+                WrapperPayloadType.AUTH_REQUEST -> {
                     handleAuthRequest(wrapperMessage, device, senderAddress, senderPort)
                 }
-                MessageType.GRANT_CONFIRMATION -> {
+                WrapperPayloadType.GRANT_CONFIRMATION -> {
                     handleGrantConfirmation(wrapperMessage, device)
                 }
-                MessageType.AUTH_CANCEL -> {
+                WrapperPayloadType.AUTH_CANCEL -> {
                     handleAuthCancel(wrapperMessage, device)
                 }
-                else -> {
-                    Log.w(TAG, "Unknown message type, ignoring")
+                WrapperPayloadType.AUTH_GRANT,
+                WrapperPayloadType.AUTH_DENIAL -> {
+                    Log.w(TAG, "Unexpected server-originated message type $messageType, ignoring")
                 }
             }
         } catch (e: Exception) {
             Log.e(TAG, "Failed to handle incoming packet", e)
         }
-    }
-
-    private enum class MessageType {
-        AUTH_REQUEST,
-        GRANT_CONFIRMATION,
-        AUTH_CANCEL,
-        UNKNOWN,
     }
 
     /**
@@ -627,21 +622,6 @@ class AuthenticationService : Service() {
         } catch (e: Exception) {
             Log.w(TAG, "Failed to extract temporal ID from packet", e)
             null
-        }
-    }
-
-    private fun determineMessageType(wrapperMessage: ByteArray): MessageType {
-        return try {
-            val typeStr = determineWrapperMessageType(wrapperMessage) ?: "UNKNOWN"
-            when (typeStr) {
-                "AUTH_REQUEST" -> MessageType.AUTH_REQUEST
-                "GRANT_CONFIRMATION" -> MessageType.GRANT_CONFIRMATION
-                "AUTH_CANCEL" -> MessageType.AUTH_CANCEL
-                else -> MessageType.UNKNOWN
-            }
-        } catch (e: Exception) {
-            Log.w(TAG, "Failed to determine message type", e)
-            MessageType.UNKNOWN
         }
     }
 

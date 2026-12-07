@@ -17,6 +17,7 @@ import android.util.Log
 import androidx.core.app.ActivityCompat
 import dev.rourunisen.tapauth.biometric.BiometricHelper
 import dev.rourunisen.tapauth.crypto.TapauthException
+import dev.rourunisen.tapauth.crypto.WrapperPayloadType
 import dev.rourunisen.tapauth.crypto.createDenialWrapperMessage
 import dev.rourunisen.tapauth.crypto.createGrantWrapperMessage
 import dev.rourunisen.tapauth.crypto.decryptEncryptedPacket
@@ -1181,10 +1182,10 @@ class BleGattService : Service() {
             // Remember which pairing owns this link so notifications can be verified against it.
             connectionDevices[gatt] = matchedDevice
 
-            // Step 4: Determine message type and route accordingly
+            // Step 4: Determine message type and route accordingly (exhaustive; no else fallback)
             val messageType =
                 try {
-                    determineMessageType(wrapperMessageBytes) ?: "UNKNOWN"
+                    determineMessageType(wrapperMessageBytes)
                 } catch (e: Exception) {
                     Log.e(TAG, "Failed to determine BLE message type", e)
                     disconnectGatt(gatt)
@@ -1194,10 +1195,14 @@ class BleGattService : Service() {
             Log.d(TAG, "BLE message type: $messageType")
 
             when (messageType) {
-                "AUTH_REQUEST" -> handleAuthRequest(gatt, wrapperMessageBytes, matchedDevice)
-                "AUTH_CANCEL" -> handleAuthCancelBle(gatt, wrapperMessageBytes, matchedDevice)
-                else -> {
-                    Log.w(TAG, "Unknown BLE message type: $messageType, disconnecting")
+                WrapperPayloadType.AUTH_REQUEST ->
+                    handleAuthRequest(gatt, wrapperMessageBytes, matchedDevice)
+                WrapperPayloadType.AUTH_CANCEL ->
+                    handleAuthCancelBle(gatt, wrapperMessageBytes, matchedDevice)
+                WrapperPayloadType.AUTH_GRANT,
+                WrapperPayloadType.AUTH_DENIAL,
+                WrapperPayloadType.GRANT_CONFIRMATION -> {
+                    Log.w(TAG, "Unexpected BLE message type: $messageType, disconnecting")
                     disconnectGatt(gatt)
                 }
             }

@@ -76,7 +76,7 @@ class TapAuthCryptoTest {
 
         assertEquals(
             "The decrypted grant wrapper must still be a grant",
-            "AUTH_GRANT",
+            WrapperPayloadType.AUTH_GRANT,
             determineMessageType(wrapper),
         )
         // v2 signs only the WrapperMessage, so the grant carries the raw 32-byte challenge.
@@ -105,7 +105,7 @@ class TapAuthCryptoTest {
 
         assertEquals(
             "The decrypted denial wrapper must still be a denial",
-            "AUTH_DENIAL",
+            WrapperPayloadType.AUTH_DENIAL,
             determineMessageType(wrapper),
         )
         assertTrue(
@@ -812,7 +812,7 @@ class TapAuthCryptoTest {
             session.createKeepalive()
         }
         assertThrows(IllegalStateException::class.java) {
-            session.createAbort(PAIRING_ABORT_SESSION_EXPIRED)
+            session.createAbort(AbortReason.SESSION_EXPIRED)
         }
     }
 
@@ -828,9 +828,9 @@ class TapAuthCryptoTest {
             // incoming abort included — is refused instead of reviving a session whose key material
             // is gone. The defect this catches: createAbort leaving the session live, which would
             // let a cancelled handshake keep answering.
-            session.createAbort(PAIRING_ABORT_USER_REJECTED_SAS)
+            session.createAbort(AbortReason.USER_REJECTED_SAS)
             assertThrows(TapauthException.State::class.java) {
-                session.createAbort(PAIRING_ABORT_SESSION_EXPIRED)
+                session.createAbort(AbortReason.SESSION_EXPIRED)
             }
             assertThrows(TapauthException.State::class.java) {
                 session.createInit()
@@ -1080,7 +1080,7 @@ class TapAuthCryptoTest {
         val sourceId = ByteArray(16) { (it * 13 + 5).toByte() }
         val source = createSession(sourceId, ed25519PrivateKey)
         try {
-            val frame = source.createAbort(PAIRING_ABORT_USER_REJECTED_SAS)
+            val frame = source.createAbort(AbortReason.USER_REJECTED_SAS)
             assertArrayEquals(
                 "A PairingAbort must carry the session id it was built for",
                 sourceId,
@@ -1192,12 +1192,6 @@ private const val HASH_BLAKE3 = 2
  * argument: the paired Client's persisted `signatureAlgorithm`, never derived from the message.
  */
 private const val ED25519 = 1
-
-/** `PairingAbortReason.USER_REJECTED_SAS` (`proto/auth_protocol.proto`). */
-private const val PAIRING_ABORT_USER_REJECTED_SAS = 1
-
-/** `PairingAbortReason.SESSION_EXPIRED` (`proto/auth_protocol.proto`). */
-private const val PAIRING_ABORT_SESSION_EXPIRED = 5
 
 private const val PROTOCOL_V2 = 2
 private const val SERVER_DEVICE_NAME = "Pixel 9 Pro"

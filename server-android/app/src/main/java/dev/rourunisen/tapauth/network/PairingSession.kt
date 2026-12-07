@@ -3,6 +3,7 @@ package dev.rourunisen.tapauth.network
 import android.content.Context
 import android.os.Build
 import android.util.Log
+import dev.rourunisen.tapauth.crypto.AbortReason
 import dev.rourunisen.tapauth.crypto.PairingSession as CryptoPairingSession
 import dev.rourunisen.tapauth.crypto.ParsedPairingResponse
 import dev.rourunisen.tapauth.crypto.TapauthException
@@ -181,12 +182,6 @@ class PairingSession(
          * for a reason this phone chose itself.
          */
         private const val REMOTE_ABORT_MESSAGE = "The desktop aborted the pairing"
-
-        /** `PairingAbortReason.USER_REJECTED_SAS` */
-        private const val PAIRING_ABORT_USER_REJECTED_SAS = 1
-
-        /** `PairingAbortReason.SESSION_EXPIRED` */
-        private const val PAIRING_ABORT_SESSION_EXPIRED = 5
     }
 
     private val deviceRepository = DeviceRepository(context)
@@ -361,7 +356,7 @@ class PairingSession(
             when (val approval = awaitApproval(locked)) {
                 is Approval.Approved -> Unit
                 is Approval.Rejected -> {
-                    sendAbort(locked, PAIRING_ABORT_USER_REJECTED_SAS)
+                    sendAbort(locked, AbortReason.USER_REJECTED_SAS)
                     emit(PairingUpdate.Cancelled)
                     return
                 }
@@ -648,7 +643,7 @@ class PairingSession(
             if (stashedPacket == null) stashedPacket = packet
         }
         Log.i(TAG, "SAS approval timed out after ${SAS_APPROVAL_TIMEOUT_MS}ms")
-        sendAbort(locked, PAIRING_ABORT_SESSION_EXPIRED)
+        sendAbort(locked, AbortReason.SESSION_EXPIRED)
         return Approval.Expired
     }
 
@@ -858,7 +853,7 @@ class PairingSession(
      * phone→desktop direction of `cryptography-specification.md` §2.2) and verifies incoming aborts
      * with `K_c2s`, so passing a key here would be both redundant and a way to break it.
      */
-    private suspend fun sendAbort(locked: Locked, reason: Int) {
+    private suspend fun sendAbort(locked: Locked, reason: AbortReason) {
         val session = synchronized(sessionLock) { pairingSession }
         if (session == null) {
             Log.w(TAG, "No pairing session to abort with")

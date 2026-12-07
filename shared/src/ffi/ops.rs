@@ -766,19 +766,11 @@ pub(crate) fn pairing_create_keepalive(
     encode_session_packet(session, pairing_packet::Msg::Keepalive(keepalive))
 }
 
-/// Resolve a caller-supplied `PairingAbortReason` id.
-fn pairing_abort_reason(value: i32) -> Result<PairingAbortReason, TapauthError> {
-    PairingAbortReason::try_from(value).map_err(|_| TapauthError::Argument {
-        detail: format!("unknown pairing abort reason id {value}"),
-    })
-}
-
 /// Build an abort (serialized `PairingPacket` with `PairingAbort`).
 pub(crate) fn pairing_create_abort(
     session: &ServerPairingSession,
-    reason: i32,
+    reason: PairingAbortReason,
 ) -> Result<Vec<u8>, TapauthError> {
-    let reason = pairing_abort_reason(reason)?;
     let abort = session.create_abort(reason)?;
     encode_session_packet(session, pairing_packet::Msg::Abort(abort))
 }
@@ -813,29 +805,20 @@ pub(crate) fn pairing_packet_session_id(
     })
 }
 
-/// Name the payload type of a `WrapperMessage`.
+/// Decode the payload type of serialized `WrapperMessage` bytes.
 ///
 /// This is a dispatch hint only: `payload_type` is reported **before** verification,
-/// and every parse entry point re-checks it against the signed transcript.
-pub(crate) fn payload_type_name(wrapper: &WrapperMessage) -> Option<&'static str> {
-    match PayloadType::try_from(wrapper.payload_type).ok()? {
-        PayloadType::AuthRequest => Some("AUTH_REQUEST"),
-        PayloadType::AuthGrant => Some("AUTH_GRANT"),
-        PayloadType::AuthDenial => Some("AUTH_DENIAL"),
-        PayloadType::GrantConfirmation => Some("GRANT_CONFIRMATION"),
-        PayloadType::AuthCancel => Some("AUTH_CANCEL"),
-        PayloadType::Unspecified => None,
-    }
-}
-
-/// Name the payload type of serialized `WrapperMessage` bytes.
-///
-/// A dispatch hint only — see [`payload_type_name`].
-pub(crate) fn message_type_name(
-    wrapper_bytes: &[u8],
-) -> Result<Option<&'static str>, TapauthError> {
+/// and every parse entry point re-checks it against the signed transcript. Unknown or
+/// `UNSPECIFIED` wire values are rejected with [`TapauthError::Argument`] instead of
+/// silently returning `None`.
+pub(crate) fn message_payload_type(wrapper_bytes: &[u8]) -> Result<PayloadType, TapauthError> {
     let wrapper = decode_wrapper(wrapper_bytes)?;
-    Ok(payload_type_name(&wrapper))
+    match PayloadType::try_from(wrapper.payload_type) {
+        Ok(PayloadType::Unspecified) | Err(_) => Err(TapauthError::Argument {
+            detail: format!("unknown or unspecified payload type {}", wrapper.payload_type),
+        }),
+        Ok(pt) => Ok(pt),
+    }
 }
 
 /// Read the validated `temporal_identifier` of a serialized `EncryptedPacket`.
