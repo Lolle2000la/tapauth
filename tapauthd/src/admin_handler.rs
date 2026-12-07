@@ -52,14 +52,27 @@ async fn settle(handled: Handled, reload: impl Future<Output = ()>) -> ipc::Admi
     }
 }
 
+fn is_mutating_admin_request(request: &ipc::AdminRequest) -> bool {
+    matches!(
+        request.payload,
+        Some(
+            ipc::admin_request::Payload::CompletePairing(_)
+                | ipc::admin_request::Payload::RemoveDevice(_)
+                | ipc::admin_request::Payload::RotateCsk(_)
+                | ipc::admin_request::Payload::SaveConfig(_)
+                | ipc::admin_request::Payload::RecoverTpm(_)
+        )
+    )
+}
+
 pub async fn handle_admin_request(
     request: ipc::AdminRequest,
     daemon_lock: &RwLock<Arc<DaemonState>>,
     pairing_state: &Arc<Mutex<Option<PairingState>>>,
+    mutation_lock: &Mutex<()>,
     caller_pid: i32,
     caller_uid: u32,
 ) -> ipc::AdminResponse {
-    let daemon = daemon_lock.read().await.clone();
     let identity = match resolve_peer(caller_pid, caller_uid) {
         Ok(id) => id,
         Err(e) => return err_resp(ipc::AdminStatus::AdminError, e.to_string()),
@@ -82,9 +95,36 @@ pub async fn handle_admin_request(
     }
 
     let username = identity.username;
+    execute_authorized_admin_request(
+        request,
+        daemon_lock,
+        pairing_state,
+        mutation_lock,
+        &username,
+    )
+    .await
+}
+
+async fn execute_authorized_admin_request(
+    request: ipc::AdminRequest,
+    daemon_lock: &RwLock<Arc<DaemonState>>,
+    pairing_state: &Arc<Mutex<Option<PairingState>>>,
+    mutation_lock: &Mutex<()>,
+    username: &str,
+) -> ipc::AdminResponse {
+    // Serialize mutating admin operations (and their reload) with a dedicated
+    // lock so concurrent RotateCsk / RemoveDevice / CompletePairing cannot
+    // overwrite each other, while read-only ops and CancelPairing never wait.
+    let _mutation_guard = if is_mutating_admin_request(&request) {
+        Some(mutation_lock.lock().await)
+    } else {
+        None
+    };
+
+    let daemon = daemon_lock.read().await.clone();
 
     settle(
-        dispatch(request, &daemon, pairing_state, &username).await,
+        dispatch(request, &daemon, pairing_state, username).await,
         async {
             let new_daemon = daemon.reload();
             *daemon_lock.write().await = new_daemon;
@@ -458,5 +498,165 @@ mod tests {
             "a different real port must be reported as a mismatch, got {:?}",
             mismatch.error_message
         );
+    }
+
+    #[tokio::test]
+    async fn mutating_admin_requests_are_serialized_while_reads_do_not_block() {
+        let udp_socket = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let udp_dispatcher = Arc::new(crate::transport::UdpDispatcher::new(udp_socket.clone()));
+        let daemon = Arc::new(DaemonState {
+            config_manager: Arc::new(shared::config::ClientConfigManager::new()),
+            paired_servers: Arc::new(std::collections::HashMap::new()),
+            keypair: None,
+            csk: None,
+            hostname: "host".to_string(),
+            udp_socket,
+            udp_dispatcher,
+            init_error: None,
+        });
+        let daemon_lock = Arc::new(RwLock::new(daemon));
+        let pairing_state: Arc<Mutex<Option<PairingState>>> = Arc::new(Mutex::new(None));
+        let mutation_lock = Arc::new(Mutex::new(()));
+
+        // Simulate an in-flight mutating admin call holding the mutation lock.
+        let held = mutation_lock.lock().await;
+
+        // A read-only request must complete immediately without waiting for the mutation lock.
+        let read_req = ipc::AdminRequest {
+            payload: Some(ipc::admin_request::Payload::GetDaemonStatus(
+                ipc::GetDaemonStatusRequest {},
+            )),
+        };
+        let read_resp = tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            execute_authorized_admin_request(
+                read_req,
+                &daemon_lock,
+                &pairing_state,
+                &mutation_lock,
+                "alice",
+            ),
+        )
+        .await
+        .expect("read-only admin request must not block on mutation_lock");
+        assert_eq!(read_resp.status, ipc::AdminStatus::AdminSuccess as i32);
+
+        // A second mutating request must wait until the first mutation releases the lock.
+        let dl = daemon_lock.clone();
+        let ps = pairing_state.clone();
+        let ml = mutation_lock.clone();
+        let mut_task = tokio::spawn(async move {
+            let req = ipc::AdminRequest {
+                payload: Some(ipc::admin_request::Payload::RotateCsk(
+                    ipc::RotateCskRequest {},
+                )),
+            };
+            execute_authorized_admin_request(req, &dl, &ps, &ml, "alice").await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        assert!(
+            !mut_task.is_finished(),
+            "concurrent mutating admin request must wait on mutation_lock"
+        );
+
+        drop(held);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), mut_task)
+            .await
+            .expect("queued mutating request must finish once lock is released")
+            .unwrap();
+    }
+
+    #[cfg(feature = "dev-state-override")]
+    #[tokio::test]
+    async fn concurrent_rotate_csk_and_complete_pairing_do_not_clobber_rotated_csk() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir =
+            std::env::temp_dir().join(format!("tapauth-t05-serialize-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let _env_guard = crate::auth_handler::tests::TEST_STATE_DIR_LOCK.lock().await;
+        let prev = std::env::var_os("TAPAUTH_STATE_DIR");
+        std::env::set_var("TAPAUTH_STATE_DIR", &dir);
+
+        let mgr = Arc::new(shared::config::ClientConfigManager::new());
+        let initial_csk = shared::ClientSymmetricKey::generate().unwrap();
+        mgr.save_csk(&initial_csk).unwrap();
+        let kp = shared::Ed25519KeyPair::generate().unwrap();
+        mgr.save_keypair(&kp).unwrap();
+
+        let udp_socket = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let udp_dispatcher = Arc::new(crate::transport::UdpDispatcher::new(udp_socket.clone()));
+        let daemon = Arc::new(DaemonState {
+            config_manager: mgr.clone(),
+            paired_servers: Arc::new(std::collections::HashMap::new()),
+            keypair: Some(kp),
+            csk: Some(initial_csk.clone()),
+            hostname: "host".to_string(),
+            udp_socket,
+            udp_dispatcher,
+            init_error: None,
+        });
+        let daemon_lock = Arc::new(RwLock::new(daemon));
+        let pairing_state: Arc<Mutex<Option<PairingState>>> = Arc::new(Mutex::new(None));
+        let mutation_lock = Arc::new(Mutex::new(()));
+
+        let dl1 = daemon_lock.clone();
+        let ps1 = pairing_state.clone();
+        let ml1 = mutation_lock.clone();
+        let rotate_task = tokio::spawn(async move {
+            let req = ipc::AdminRequest {
+                payload: Some(ipc::admin_request::Payload::RotateCsk(
+                    ipc::RotateCskRequest {},
+                )),
+            };
+            execute_authorized_admin_request(req, &dl1, &ps1, &ml1, "alice").await
+        });
+
+        let ml2 = mutation_lock.clone();
+        let dl2 = daemon_lock.clone();
+        let mgr2 = mgr.clone();
+        let pairing_task = tokio::spawn(async move {
+            let _guard = ml2.lock().await;
+            let csk_inside_lock = mgr2.load_csk().unwrap();
+            let server = shared::PairedServer {
+                name: "pixel".to_string(),
+                public_key: hex::encode([0x22u8; 32]),
+                allowed_users: vec!["alice".to_string()],
+                paired_at: chrono::Utc::now(),
+                signature_algorithm: shared::protocol::pb::SignatureAlgorithm::Ed25519,
+            };
+            mgr2.add_paired_server(server.public_key.clone(), server)
+                .unwrap();
+            mgr2.save_csk(&csk_inside_lock).unwrap();
+            let reloaded = dl2.read().await.reload();
+            *dl2.write().await = reloaded;
+            csk_inside_lock
+        });
+
+        let rotate_resp = rotate_task.await.unwrap();
+        let csk_seen_by_pairing = pairing_task.await.unwrap();
+        assert_eq!(rotate_resp.status, ipc::AdminStatus::AdminSuccess as i32);
+
+        let final_csk = mgr.load_csk().unwrap();
+        assert_ne!(
+            final_csk.as_bytes(),
+            initial_csk.as_bytes(),
+            "rotated CSK must not be overwritten by pre-rotation snapshot"
+        );
+        assert_eq!(
+            final_csk.as_bytes(),
+            csk_seen_by_pairing.as_bytes(),
+            "persisted CSK must match the rotated key"
+        );
+        assert_eq!(daemon_lock.read().await.paired_servers.len(), 1);
+
+        match prev {
+            Some(v) => std::env::set_var("TAPAUTH_STATE_DIR", v),
+            None => std::env::remove_var("TAPAUTH_STATE_DIR"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

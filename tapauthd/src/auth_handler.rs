@@ -1558,7 +1558,7 @@ impl AuthSession {
     clippy::panic,
     clippy::indexing_slicing
 )]
-mod tests {
+pub(crate) mod tests {
     use super::response_table::{refuse_unrecognised_payload_type, response_row, RESPONSE_ROWS};
     use super::*;
     use shared::protocol::pb::SignatureAlgorithm;
@@ -2872,6 +2872,9 @@ mod tests {
         );
     }
 
+    pub(crate) static TEST_STATE_DIR_LOCK: tokio::sync::Mutex<()> =
+        tokio::sync::Mutex::const_new(());
+
     #[tokio::test]
     async fn daemon_starts_degraded_instead_of_exiting_on_corrupt_or_world_readable_state_files() {
         use std::os::unix::fs::PermissionsExt;
@@ -2890,11 +2893,8 @@ mod tests {
         std::fs::write(&cfg_path, b"{truncated").unwrap();
         std::fs::set_permissions(&cfg_path, std::fs::Permissions::from_mode(0o600)).unwrap();
 
+        let _guard = TEST_STATE_DIR_LOCK.lock().await;
         let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-
-        // Serialize TAPAUTH_STATE_DIR mutation in this test process.
-        static STATE_DIR_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _guard = STATE_DIR_LOCK.lock().unwrap();
         let prev = std::env::var_os("TAPAUTH_STATE_DIR");
         std::env::set_var("TAPAUTH_STATE_DIR", &dir);
 

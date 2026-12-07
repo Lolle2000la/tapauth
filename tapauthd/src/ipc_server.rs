@@ -38,6 +38,7 @@ pub(crate) struct ServerState {
     pub(crate) cancel_registry: Arc<Mutex<HashMap<String, oneshot::Sender<()>>>>,
     pub(crate) recent_requests: Arc<Mutex<HashMap<String, RecentAuthRequest>>>,
     pub(crate) pending_pairing: Arc<Mutex<Option<PairingState>>>,
+    pub(crate) mutation_lock: Arc<Mutex<()>>,
 }
 
 /// Accept IPC connections for the lifetime of the daemon.
@@ -126,6 +127,7 @@ async fn handle_conn(
                     admin_req,
                     &server_state.daemon,
                     &server_state.pending_pairing,
+                    &server_state.mutation_lock,
                     caller_pid,
                     caller_uid,
                 )
@@ -403,6 +405,7 @@ mod tests {
             cancel_registry: Arc::new(Mutex::new(HashMap::new())),
             recent_requests: Arc::new(Mutex::new(HashMap::new())),
             pending_pairing: Arc::new(Mutex::new(None)),
+            mutation_lock: Arc::new(Mutex::new(())),
         });
         (state, daemon)
     }

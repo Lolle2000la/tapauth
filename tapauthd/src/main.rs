@@ -198,6 +198,7 @@ async fn bootstrap(
         cancel_registry: Arc::new(Mutex::new(HashMap::new())),
         recent_requests: Arc::new(Mutex::new(HashMap::new())),
         pending_pairing: Arc::new(Mutex::new(None)),
+        mutation_lock: Arc::new(Mutex::new(())),
     });
 
     Ok((listener, server_state, using_systemd_socket))
