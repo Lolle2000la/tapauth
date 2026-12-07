@@ -50,8 +50,12 @@
     <string name="home_title">TapAuth</string>
     <string name="home_udp_service">UDP Service</string>
     <string name="home_port_display">Port %1$d</string>
+    <string name="home_port_running">Port %1$d · Running</string>
+    <string name="home_port_stopped">Port %1$d · Stopped</string>
     <string name="home_ble_server">BLE GATT Server</string>
     <string name="home_ble_advertising">Advertising</string>
+    <string name="home_status_stopped">Stopped</string>
+    <string name="home_status_disabled">Disabled</string>
     <string name="home_pair_new_device">Pair New Device</string>
     <string name="home_paired_devices">Paired Devices</string>
     <string name="home_settings">Settings</string>

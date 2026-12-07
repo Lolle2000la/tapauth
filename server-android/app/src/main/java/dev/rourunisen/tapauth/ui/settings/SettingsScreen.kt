@@ -89,10 +89,6 @@ fun SettingsScreen(onBack: () -> Unit) {
         dev.rourunisen.tapauth.service.ServiceStatusManager.udpRunning.collectAsState(
             initial = config.udpRunning,
         )
-    val bleState by
-        dev.rourunisen.tapauth.service.ServiceStatusManager.bleRunning.collectAsState(
-            initial = config.bleRunning,
-        )
 
     // Handle system back button
     BackHandler(onBack = onBack)
