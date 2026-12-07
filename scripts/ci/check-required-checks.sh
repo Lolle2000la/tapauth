@@ -45,28 +45,71 @@ if ((${#contexts[@]} == 0)); then
   exit 1
 fi
 
-missing=0
-for context in "${contexts[@]}"; do
-  found=false
-  for wf in "${workflows[@]}"; do
-    # A job-level `name:` is indented four spaces (jobs themselves two); step
-    # names are deeper, so the anchored match cannot be satisfied by a step.
-    if grep -qxF -- "    name: $context" "$wf"; then
-      found=true
-      break
-    fi
-  done
-  if [[ $found == false ]]; then
-    missing=1
-    {
-      echo "error: required check '$context' matches no job \`name:\` in"
-      echo "       .github/workflows/ci.yml or .github/workflows/ci-android.yml."
-      echo "       Fix by restoring that job name, or by updating the contexts array"
-      echo "       in scripts/ci/check-required-checks.sh and the live ruleset 16779046."
-      echo "       A required check that nothing reports stays Pending forever, so every"
-      echo "       merge-queue entry stalls until check_response_timeout_minutes expires."
-    } >&2
-  fi
-done
+python3 - "${workflows[@]}" -- "${contexts[@]}" <<'PY'
+import sys
+import yaml
 
-exit "$missing"
+args = sys.argv[1:]
+sep = args.index("--")
+workflow_paths = args[:sep]
+required_contexts = args[sep + 1 :]
+
+parsed = []
+for wf_path in workflow_paths:
+    with open(wf_path, "r", encoding="utf-8") as fh:
+        data = yaml.safe_load(fh)
+    if not isinstance(data, dict):
+        print(f"error: {wf_path} did not parse as a YAML mapping", file=sys.stderr)
+        sys.exit(2)
+    parsed.append((wf_path, data))
+
+errors = 0
+for context in required_contexts:
+    matches = []
+    for wf_path, data in parsed:
+        jobs = data.get("jobs") or {}
+        for job_id, job in jobs.items():
+            if isinstance(job, dict) and job.get("name") == context:
+                matches.append((wf_path, data, job_id, job))
+
+    if len(matches) != 1:
+        errors = 1
+        print(
+            f"error: required check '{context}' matched {len(matches)} job(s) across workflows (expected 1).",
+            file=sys.stderr,
+        )
+        continue
+
+    wf_path, data, job_id, job = matches[0]
+    on_cfg = data.get("on", data.get(True))
+    if not isinstance(on_cfg, dict):
+        errors = 1
+        print(f"error: {wf_path} 'on:' trigger must be a mapping for '{context}'.", file=sys.stderr)
+        continue
+
+    for trigger in ("pull_request", "merge_group"):
+        if trigger not in on_cfg:
+            errors = 1
+            print(f"error: {wf_path} (job '{job_id}' / '{context}') is missing '{trigger}' trigger.", file=sys.stderr)
+        else:
+            tval = on_cfg[trigger]
+            if isinstance(tval, dict) and ("paths" in tval or "paths-ignore" in tval):
+                errors = 1
+                print(
+                    f"error: {wf_path} '{trigger}' has paths/paths-ignore filter, which can skip required check '{context}'.",
+                    file=sys.stderr,
+                )
+
+    if "if" in job:
+        errors = 1
+        print(f"error: {wf_path} job '{job_id}' ('{context}') has job-level 'if:', which can skip required check.", file=sys.stderr)
+    if job.get("continue-on-error") is True:
+        errors = 1
+        print(f"error: {wf_path} job '{job_id}' ('{context}') sets 'continue-on-error: true'.", file=sys.stderr)
+    strategy = job.get("strategy")
+    if isinstance(strategy, dict) and "matrix" in strategy:
+        errors = 1
+        print(f"error: {wf_path} job '{job_id}' ('{context}') uses 'strategy.matrix', changing reported check names.", file=sys.stderr)
+
+sys.exit(errors)
+PY

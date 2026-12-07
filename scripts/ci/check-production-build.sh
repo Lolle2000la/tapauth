@@ -39,6 +39,27 @@ fi
 # var at all, so its cfg'd warning literal carries the tag that is scanned for.
 DEV_VARS_CLIENT=("TAPAUTHD_SOCK" "TAPAUTH_STATE_DIR" "TAPAUTH_DEV_UDP_TARGET" "TAPAUTH_DEV_MODE")
 DEV_VARS_DAEMON=("TAPAUTHD_SOCK" "TAPAUTH_STATE_DIR" "TAPAUTH_DEV_UDP_TARGET" "TAPAUTH_DEV_MODE" "dev-firewall-bypass")
+FORBIDDEN_FEATURES=(
+    "dev-state-override"
+    "dev-udp-loopback"
+    "dev-polkit-bypass"
+    "dev-firewall-bypass"
+    "dev-socket-override"
+    "fallback-socket"
+    "fuzz-api"
+)
+
+echo "==> Checking resolved Cargo feature graphs (default features)"
+for crate in shared tapauthd client-pam client-config-gui; do
+    tree_out=$(cargo tree -e features -p "$crate")
+    for feat in "${FORBIDDEN_FEATURES[@]}"; do
+        if grep -qF "feature \"${feat}\"" <<<"$tree_out"; then
+            echo "❌ ERROR: crate '$crate' enables forbidden dev/test feature '$feat' in default build"
+            exit 1
+        fi
+    done
+    echo "✅ $crate: no dev/test features in resolved feature graph"
+done
 
 echo "==> Building production artifacts (per crate, default features, debug & release)"
 # Mirrors install.sh: each crate is built on its own so no dev feature can be
