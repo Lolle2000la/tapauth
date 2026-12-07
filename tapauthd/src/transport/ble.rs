@@ -298,8 +298,9 @@ impl GattState {
 
 /// Authentication-only state; `None` on a pairing-only transport.
 struct AuthState {
-    /// 10-byte temporal identifier carried in the advertisement.
-    temporal_id: [u8; 10],
+    /// Current 10-byte temporal identifier carried in the advertisement (refreshed on rollover).
+    temporal_id: tokio::sync::Mutex<[u8; 10]>,
+    hash_algorithm: shared::protocol::pb::HashAlgorithm,
     csk: shared::crypto::ClientSymmetricKey,
     /// Paired Servers whose signature may conclude the wait for a response.
     server_verifiers: Vec<ServerVerifier>,
@@ -374,6 +375,7 @@ impl BleTransport {
     /// * `server_verifiers` - Paired Servers whose signature may answer
     pub async fn new(
         temporal_id: [u8; 10],
+        hash_algorithm: shared::protocol::pb::HashAlgorithm,
         csk: shared::crypto::ClientSymmetricKey,
         server_verifiers: Vec<ServerVerifier>,
     ) -> Result<Self, AuthError> {
@@ -381,7 +383,8 @@ impl BleTransport {
         Ok(Self::from_adapter(
             adapter,
             Some(AuthState {
-                temporal_id,
+                temporal_id: tokio::sync::Mutex::new(temporal_id),
+                hash_algorithm,
                 csk,
                 server_verifiers,
             }),
@@ -964,27 +967,38 @@ impl BleTransport {
 
 impl Transport for BleTransport {
     async fn send_request(&self, packet: &EncryptedPacket) -> Result<(), AuthError> {
-        let temporal_id = self.require_auth("send_request")?.temporal_id;
-
-        // Only set up once (on first call)
-        if self.adv_handle.lock().await.is_some() {
-            // Already set up, nothing to do
-            return Ok(());
-        }
+        let auth = self.require_auth("send_request")?;
 
         let send_start = Instant::now();
 
-        // Encode request packet for GATT characteristic
+        // Always update the readable command characteristic with the freshly
+        // encrypted packet (fresh nonce and current temporal ID on each retransmit).
         let mut request_bytes = Vec::new();
         packet
             .encode(&mut request_bytes)
             .map_err(|e| AuthError::BleError(format!("Failed to encode request: {}", e)))?;
-
-        // The peer reads the request from CLIENT_COMMAND_CHAR_UUID on connect.
         *self.gatt.command_value.lock().await = request_bytes;
 
+        if self.adv_handle.lock().await.is_some() {
+            // Refresh the advertised temporal ID if a 60s window rollover occurred.
+            let fresh_id = shared::crypto::generate_current_ble_temporal_identifier_with_alg(
+                &auth.csk,
+                auth.hash_algorithm,
+            )
+            .map_err(|e| AuthError::BleError(format!("Failed to refresh BLE temporal ID: {e}")))?;
+            let mut cur_id = auth.temporal_id.lock().await;
+            if *cur_id != fresh_id {
+                *cur_id = fresh_id;
+                drop(cur_id);
+                drop(self.adv_handle.lock().await.take());
+                self.start_advertising(fresh_id.to_vec()).await?;
+            }
+            return Ok(());
+        }
+
+        let initial_id = *auth.temporal_id.lock().await;
         self.ensure_gatt(GattMode::Authentication).await?;
-        self.start_advertising(temporal_id.to_vec()).await?;
+        self.start_advertising(initial_id.to_vec()).await?;
 
         tracing::trace!("send_request completed in {:?}", send_start.elapsed());
         Ok(())

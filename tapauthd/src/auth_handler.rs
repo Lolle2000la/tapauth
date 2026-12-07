@@ -95,7 +95,6 @@ struct AwaitAuthParams<'a, B: Transport, U: Transport> {
     udp_abort: tokio::task::AbortHandle,
     ble_transport: &'a Option<Arc<B>>,
     udp_transport: &'a Arc<U>,
-    cancel_packet: &'a EncryptedPacket,
     deadline: tokio::time::Instant,
 }
 
@@ -724,17 +723,8 @@ impl AuthSession {
             .as_ref()
             .unwrap_or_else(|| unreachable!("keypair checked in health check"));
         sign_wrapper_message(&mut wrapper, keypair)?;
-        let packet = create_encrypted_packet_with_csk_nonce(
-            self.state
-                .csk
-                .as_ref()
-                .unwrap_or_else(|| unreachable!("csk checked in health check")),
-            self.csk_meta.symmetric_algorithm,
-            self.csk_meta.hash_algorithm,
-            &wrapper,
-        )?;
 
-        let auth_result = self.try_parallel_authentication(&packet, deadline).await;
+        let auth_result = self.try_parallel_authentication(&wrapper, deadline).await;
 
         match auth_result {
             Ok(()) => Ok(self.response(
@@ -774,7 +764,7 @@ impl AuthSession {
     #[cfg(feature = "ble")]
     async fn try_parallel_authentication(
         &mut self,
-        packet: &EncryptedPacket,
+        request_wrapper: &WrapperMessage,
         deadline: tokio::time::Instant,
     ) -> Result<(), AuthHandlerError> {
         let temporal_id = generate_current_ble_temporal_identifier_with_alg(
@@ -797,15 +787,11 @@ impl AuthSession {
         let (cancel_tx, cancel_rx) = oneshot::channel();
         self.register_cancel_handler(cancel_tx).await;
 
-        // Pre-compute cancel packet
-        let cancel_packet = self.create_cancel_packet()?;
-
         self.race_transports(
             &ble_transport,
             &udp_transport,
-            packet,
+            request_wrapper,
             cancel_rx,
-            &cancel_packet,
             deadline,
         )
         .await
@@ -819,13 +805,13 @@ impl AuthSession {
         &self,
         ble_transport: &Option<Arc<B>>,
         udp_transport: &Arc<U>,
-        packet: &EncryptedPacket,
+        request_wrapper: &WrapperMessage,
         cancel_rx: oneshot::Receiver<()>,
-        cancel_packet: &EncryptedPacket,
         deadline: tokio::time::Instant,
     ) -> Result<(), AuthHandlerError> {
         // Spawn authentication tasks
-        let (ble_handle, udp_handle) = self.spawn_auth_tasks(ble_transport, udp_transport, packet);
+        let (ble_handle, udp_handle) =
+            self.spawn_auth_tasks(ble_transport, udp_transport, request_wrapper);
 
         let ble_abort = ble_handle.abort_handle();
         let udp_abort = udp_handle.abort_handle();
@@ -839,7 +825,6 @@ impl AuthSession {
             udp_abort,
             ble_transport,
             udp_transport,
-            cancel_packet,
             deadline,
         })
         .await
@@ -878,7 +863,8 @@ impl AuthSession {
             // The BLE transport verifies every response it hands back, so it gets
             // the same filtered server set as the UDP path — never every pairing.
             let verifiers = ServerVerifier::from_paired_servers(&self.allowed_servers_by_key());
-            match BleTransport::new(temporal_id, csk, verifiers).await {
+            match BleTransport::new(temporal_id, self.csk_meta.hash_algorithm, csk, verifiers).await
+            {
                 Ok(ble) => Some(Arc::new(ble)),
                 Err(e) => {
                     tracing::warn!(
@@ -940,22 +926,22 @@ impl AuthSession {
         &self,
         ble_transport: &Option<Arc<B>>,
         udp_transport: &Arc<U>,
-        packet: &EncryptedPacket,
+        request_wrapper: &WrapperMessage,
     ) -> TransportHandles {
         let run = Arc::new(self.run_params());
 
         let ble_handle = if let Some(ble) = ble_transport.clone() {
-            let packet = packet.clone();
+            let wrapper = request_wrapper.clone();
             let run = run.clone();
-            tokio::spawn(async move { Self::authenticate_with_transport(ble, &packet, run).await })
+            tokio::spawn(async move { Self::authenticate_with_transport(ble, &wrapper, run).await })
         } else {
             tokio::spawn(async { Err(AuthHandlerError::TransportDisabled) })
         };
 
         let udp_handle = if self.transports.network {
-            let packet = packet.clone();
+            let wrapper = request_wrapper.clone();
             let udp = udp_transport.clone();
-            tokio::spawn(async move { Self::authenticate_with_transport(udp, &packet, run).await })
+            tokio::spawn(async move { Self::authenticate_with_transport(udp, &wrapper, run).await })
         } else {
             tokio::spawn(async { Err(AuthHandlerError::TransportDisabled) })
         };
@@ -1012,7 +998,6 @@ impl AuthSession {
             udp_abort,
             ble_transport,
             udp_transport,
-            cancel_packet,
             deadline,
         } = params;
 
@@ -1044,7 +1029,9 @@ impl AuthSession {
                         let _ = ble.finalize().await;
                     }
                     if self.transports.network {
-                        let _ = udp_transport.send_cancel(cancel_packet).await;
+                        if let Ok(cancel_packet) = self.create_cancel_packet() {
+                            let _ = udp_transport.send_cancel(&cancel_packet).await;
+                        }
                         let _ = udp_transport.finalize().await;
                     }
                     return Err(AuthHandlerError::Timeout);
@@ -1058,7 +1045,6 @@ impl AuthSession {
                                 WinningTransport::Ble,
                                 ble_transport,
                                 udp_transport,
-                                cancel_packet,
                             )
                             .await;
                             return Ok(());
@@ -1070,7 +1056,6 @@ impl AuthSession {
                                 WinningTransport::Ble,
                                 ble_transport,
                                 udp_transport,
-                                cancel_packet,
                             )
                             .await;
                             return Err(AuthHandlerError::ExplicitDenial);
@@ -1094,7 +1079,6 @@ impl AuthSession {
                                 WinningTransport::Udp,
                                 ble_transport,
                                 udp_transport,
-                                cancel_packet,
                             )
                             .await;
                             return Ok(());
@@ -1106,7 +1090,6 @@ impl AuthSession {
                                 WinningTransport::Udp,
                                 ble_transport,
                                 udp_transport,
-                                cancel_packet,
                             )
                             .await;
                             return Err(AuthHandlerError::ExplicitDenial);
@@ -1123,7 +1106,7 @@ impl AuthSession {
                 }
                 _ = &mut cancel_rx => {
                     return self
-                        .handle_cancellation(ble_abort, udp_abort, ble_transport, udp_transport, cancel_packet)
+                        .handle_cancellation(ble_abort, udp_abort, ble_transport, udp_transport)
                         .await;
                 }
             }
@@ -1153,7 +1136,6 @@ impl AuthSession {
         winner: WinningTransport,
         ble_transport: &Option<Arc<B>>,
         udp_transport: &Arc<U>,
-        cancel_packet: &EncryptedPacket,
     ) {
         // Both grant paths funnel through here, so this is the one line that
         // names the transport which carried the grant. NOTE: the exact phrase and
@@ -1162,13 +1144,8 @@ impl AuthSession {
         // `scripts/test-e2e.sh`; keep the format specifier a `{:?}` of the
         // winner if you rename a variant.
         tracing::info!("Authentication granted over {:?}", winner);
-        self.dismiss_losing_transports(
-            success_teardown(winner),
-            ble_transport,
-            udp_transport,
-            cancel_packet,
-        )
-        .await;
+        self.dismiss_losing_transports(success_teardown(winner), ble_transport, udp_transport)
+            .await;
     }
 
     /// Dismiss the losing transport when the session ended without a grant.
@@ -1187,15 +1164,9 @@ impl AuthSession {
         winner: WinningTransport,
         ble_transport: &Option<Arc<B>>,
         udp_transport: &Arc<U>,
-        cancel_packet: &EncryptedPacket,
     ) {
-        self.dismiss_losing_transports(
-            denial_teardown(winner),
-            ble_transport,
-            udp_transport,
-            cancel_packet,
-        )
-        .await;
+        self.dismiss_losing_transports(denial_teardown(winner), ble_transport, udp_transport)
+            .await;
     }
 
     /// Apply a [`Teardown`] decision to the transports that no longer own the
@@ -1209,15 +1180,23 @@ impl AuthSession {
         teardown: Teardown,
         ble_transport: &Option<Arc<B>>,
         udp_transport: &Arc<U>,
-        cancel_packet: &EncryptedPacket,
     ) {
+        let cancel_packet =
+            if (teardown.cancel_udp && self.transports.network) || teardown.cancel_ble {
+                self.create_cancel_packet().ok()
+            } else {
+                None
+            };
+
         if let Some(ble) = ble_transport {
             if teardown.cancel_ble || teardown.finalize_ble {
                 let ble = ble.clone();
                 let cancel = cancel_packet.clone();
                 tokio::spawn(async move {
                     if teardown.cancel_ble {
-                        let _ = ble.send_cancel(&cancel).await;
+                        if let Some(ref pkt) = cancel {
+                            let _ = ble.send_cancel(pkt).await;
+                        }
                     }
                     if teardown.finalize_ble {
                         let _ = ble.finalize().await;
@@ -1226,7 +1205,9 @@ impl AuthSession {
             }
         }
         if teardown.cancel_udp && self.transports.network {
-            let _ = udp_transport.send_cancel(cancel_packet).await;
+            if let Some(ref pkt) = cancel_packet {
+                let _ = udp_transport.send_cancel(pkt).await;
+            }
         }
     }
 
@@ -1240,7 +1221,6 @@ impl AuthSession {
         udp_abort: tokio::task::AbortHandle,
         ble_transport: &Option<Arc<B>>,
         udp_transport: &Arc<U>,
-        cancel_packet: &EncryptedPacket,
     ) -> Result<(), AuthHandlerError> {
         let rid = self.request_id.as_deref().unwrap_or("-");
         tracing::info!(
@@ -1253,7 +1233,9 @@ impl AuthSession {
             // UdpTransport logs per-interface multicast failures internally, so
             // there is no error to act on here.
             tracing::info!("Multicasting AuthenticationCancel over UDP");
-            let _ = udp_transport.send_cancel(cancel_packet).await;
+            if let Ok(cancel_packet) = self.create_cancel_packet() {
+                let _ = udp_transport.send_cancel(&cancel_packet).await;
+            }
         }
 
         // Abort tasks before releasing transports
@@ -1274,7 +1256,7 @@ impl AuthSession {
     #[cfg(not(feature = "ble"))]
     async fn try_parallel_authentication(
         &mut self,
-        packet: &EncryptedPacket,
+        request_wrapper: &WrapperMessage,
         deadline: tokio::time::Instant,
     ) -> Result<(), AuthHandlerError> {
         let toml_config = shared::config::TapAuthConfig::load();
@@ -1285,16 +1267,17 @@ impl AuthSession {
         );
         let transport_arc = Arc::new(transport);
         let run = Arc::new(self.run_params());
-        let cancel_packet = self.create_cancel_packet()?;
         let result = match tokio::time::timeout_at(
             deadline,
-            Self::authenticate_with_transport(transport_arc.clone(), packet, run),
+            Self::authenticate_with_transport(transport_arc.clone(), request_wrapper, run),
         )
         .await
         {
             Ok(inner) => inner,
             Err(_) => {
-                let _ = transport_arc.send_cancel(&cancel_packet).await;
+                if let Ok(cancel_packet) = self.create_cancel_packet() {
+                    let _ = transport_arc.send_cancel(&cancel_packet).await;
+                }
                 let _ = transport_arc.finalize().await;
                 Err(AuthHandlerError::Timeout)
             }
@@ -1309,10 +1292,11 @@ impl AuthSession {
         result
     }
 
-    /// Authenticate using any Transport
+    /// Authenticate using any Transport, encrypting with a fresh nonce and current
+    /// temporal identifier on every retransmission.
     async fn authenticate_with_transport<T: Transport + Send + Sync + 'static>(
         transport: Arc<T>,
-        packet: &EncryptedPacket,
+        request_wrapper: &WrapperMessage,
         run: Arc<AuthRunParams>,
     ) -> Result<(), AuthHandlerError> {
         let timeout = get_session_timeout();
@@ -1329,8 +1313,15 @@ impl AuthSession {
                 return Err(AuthHandlerError::Timeout);
             }
 
+            let packet = create_encrypted_packet_with_csk_nonce(
+                &run.csk,
+                run.csk_meta.symmetric_algorithm,
+                run.csk_meta.hash_algorithm,
+                request_wrapper,
+            )?;
+
             // Send authentication request
-            if let Err(e) = transport.send_request(packet).await {
+            if let Err(e) = transport.send_request(&packet).await {
                 let _ = transport.finalize().await;
                 return Err(e);
             }
@@ -2797,13 +2788,7 @@ pub(crate) mod tests {
         let challenge = [0x49u8; 32];
 
         let grant = create_signed_auth_grant(challenge, &key_b).unwrap();
-        let request = create_encrypted_packet_with_csk_nonce(
-            &csk,
-            csk_meta.symmetric_algorithm,
-            csk_meta.hash_algorithm,
-            &grant,
-        )
-        .unwrap();
+        let request = grant.clone();
 
         let transport = Arc::new(UnattributableFlood {
             csk: csk.clone(),
@@ -2935,16 +2920,9 @@ pub(crate) mod tests {
         let (ble1, late_tx1) = PermitAndLateGrantTransport::new(permit_mutex.clone());
         let (udp1, _udp_tx1) =
             PermitAndLateGrantTransport::new(Arc::new(tokio::sync::Mutex::new(())));
-        let req1 = create_encrypted_packet_with_csk_nonce(
-            &csk,
-            csk_meta.symmetric_algorithm,
-            csk_meta.hash_algorithm,
-            &wrap_auth_request(
-                create_auth_request_with_challenge("bob", "host", &[0x55u8; 32]).unwrap(),
-            ),
-        )
-        .unwrap();
-        let cancel1 = session1.create_cancel_packet().unwrap();
+        let req1 = wrap_auth_request(
+            create_auth_request_with_challenge("bob", "host", &[0x55u8; 32]).unwrap(),
+        );
         let (_cancel_tx1, cancel_rx1) = oneshot::channel();
 
         let res1 = session1
@@ -2953,7 +2931,6 @@ pub(crate) mod tests {
                 &udp1,
                 &req1,
                 cancel_rx1,
-                &cancel1,
                 tokio::time::Instant::now() + Duration::from_millis(20),
             )
             .await;
@@ -2991,7 +2968,6 @@ pub(crate) mod tests {
         )
         .unwrap();
         ble_tx2.send(grant2).unwrap();
-        let cancel2 = session2.create_cancel_packet().unwrap();
         let (_cancel_tx2, cancel_rx2) = oneshot::channel();
 
         let res2 = session2
@@ -3000,7 +2976,6 @@ pub(crate) mod tests {
                 &udp2,
                 &req1,
                 cancel_rx2,
-                &cancel2,
                 tokio::time::Instant::now() + Duration::from_secs(2),
             )
             .await;
@@ -3107,22 +3082,13 @@ pub(crate) mod tests {
         let mut paired = HashMap::new();
         paired.insert("phone-a".to_string(), phone_a);
         let state = Arc::new(test_state(paired.clone()).await);
-        let csk = state.csk.clone().unwrap();
         let mut session = AuthSession::new(state, "bob".to_string(), caller(), true).unwrap();
         session.authorize(&paired);
-        let csk_meta = session.csk_meta;
         let (udp, _udp_tx) =
             PermitAndLateGrantTransport::new(Arc::new(tokio::sync::Mutex::new(())));
-        let req = create_encrypted_packet_with_csk_nonce(
-            &csk,
-            csk_meta.symmetric_algorithm,
-            csk_meta.hash_algorithm,
-            &wrap_auth_request(
-                create_auth_request_with_challenge("bob", "host", &[0x66u8; 32]).unwrap(),
-            ),
-        )
-        .unwrap();
-        let cancel = session.create_cancel_packet().unwrap();
+        let req = wrap_auth_request(
+            create_auth_request_with_challenge("bob", "host", &[0x66u8; 32]).unwrap(),
+        );
         let (_cancel_tx, cancel_rx) = oneshot::channel();
         let no_ble: Option<Arc<ImmediateFailTransport>> = None;
 
@@ -3132,7 +3098,6 @@ pub(crate) mod tests {
                 &udp,
                 &req,
                 cancel_rx,
-                &cancel,
                 tokio::time::Instant::now() + Duration::from_millis(50),
             )
             .await;
@@ -3146,23 +3111,14 @@ pub(crate) mod tests {
         let mut paired = HashMap::new();
         paired.insert("phone-a".to_string(), phone_a);
         let state = Arc::new(test_state(paired.clone()).await);
-        let csk = state.csk.clone().unwrap();
         let mut session = AuthSession::new(state, "bob".to_string(), caller(), true).unwrap();
         session.authorize(&paired);
-        let csk_meta = session.csk_meta;
         let (ble, _ble_tx) =
             PermitAndLateGrantTransport::new(Arc::new(tokio::sync::Mutex::new(())));
         let udp = Arc::new(ImmediateFailTransport);
-        let req = create_encrypted_packet_with_csk_nonce(
-            &csk,
-            csk_meta.symmetric_algorithm,
-            csk_meta.hash_algorithm,
-            &wrap_auth_request(
-                create_auth_request_with_challenge("bob", "host", &[0x67u8; 32]).unwrap(),
-            ),
-        )
-        .unwrap();
-        let cancel = session.create_cancel_packet().unwrap();
+        let req = wrap_auth_request(
+            create_auth_request_with_challenge("bob", "host", &[0x67u8; 32]).unwrap(),
+        );
         let (_cancel_tx, cancel_rx) = oneshot::channel();
 
         let res = session
@@ -3171,10 +3127,75 @@ pub(crate) mod tests {
                 &udp,
                 &req,
                 cancel_rx,
-                &cancel,
                 tokio::time::Instant::now() + Duration::from_millis(50),
             )
             .await;
         assert!(matches!(res, Err(AuthHandlerError::Timeout)));
+    }
+
+    #[tokio::test]
+    async fn retransmissions_encrypt_with_fresh_nonces() {
+        struct CapturePackets {
+            sent: Mutex<Vec<Vec<u8>>>,
+        }
+        impl Transport for CapturePackets {
+            async fn send_request(&self, packet: &EncryptedPacket) -> Result<(), AuthHandlerError> {
+                self.sent.lock().await.push(packet.ciphertext.clone());
+                Ok(())
+            }
+            async fn receive_response(
+                &self,
+                timeout: Duration,
+                _csk_meta: &CskMetadata,
+            ) -> Result<ReceiveResult, AuthHandlerError> {
+                tokio::time::sleep(timeout).await;
+                Ok(ReceiveResult::Timeout)
+            }
+            async fn send_confirmation(
+                &self,
+                _packet: &EncryptedPacket,
+                _csk_meta: &CskMetadata,
+            ) -> Result<(), AuthHandlerError> {
+                Ok(())
+            }
+            async fn send_cancel(&self, _packet: &EncryptedPacket) -> Result<(), AuthHandlerError> {
+                Ok(())
+            }
+            async fn finalize(&self) -> Result<(), AuthHandlerError> {
+                Ok(())
+            }
+        }
+
+        let transport = Arc::new(CapturePackets {
+            sent: Mutex::new(Vec::new()),
+        });
+        let run = Arc::new(AuthRunParams {
+            keypair: Ed25519KeyPair::generate().unwrap(),
+            csk: ClientSymmetricKey::generate().unwrap(),
+            csk_meta: CskMetadata::default(),
+            challenge: [0x71u8; 32],
+            username: "bob".to_string(),
+            allowed_servers: Arc::new(Vec::new()),
+        });
+        let wrapper = wrap_auth_request(
+            create_auth_request_with_challenge("bob", "host", &[0x71u8; 32]).unwrap(),
+        );
+        let t = transport.clone();
+        let handle = tokio::spawn(async move {
+            AuthSession::authenticate_with_transport(t, &wrapper, run).await
+        });
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        handle.abort();
+
+        let sent = transport.sent.lock().await;
+        assert!(
+            sent.len() >= 2,
+            "expected at least 2 transmissions, got {}",
+            sent.len()
+        );
+        assert_ne!(
+            sent[0], sent[1],
+            "retransmitted packets must carry fresh nonces/ciphertexts"
+        );
     }
 }

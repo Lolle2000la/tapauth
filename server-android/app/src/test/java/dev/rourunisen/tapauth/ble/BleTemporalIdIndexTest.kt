@@ -51,8 +51,11 @@ class BleTemporalIdIndexTest {
 
         assertEquals(deviceA, index.lookupPacket(packetIdHex(cskA)))
         assertEquals(deviceA, index.lookupAdvertisement(advertisementIdHex(cskA)))
-        // The previous window is indexed too, so a packet sent just before a rollover resolves.
+        // Both adjacent windows (W-1 and W+1) are indexed to absorb ±60s clock skew.
         assertEquals(deviceA, index.lookupPacket(packetIdHex(cskA, window - 1)))
+        assertEquals(deviceA, index.lookupPacket(packetIdHex(cskA, window + 1)))
+        assertNull(index.lookupPacket(packetIdHex(cskA, window - 2)))
+        assertNull(index.lookupPacket(packetIdHex(cskA, window + 2)))
     }
 
     @Test

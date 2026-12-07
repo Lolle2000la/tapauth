@@ -90,20 +90,25 @@ internal class BleTemporalIdIndex(
         // rebuild runs then leaves the published snapshot with an older generation, so the next
         // lookup rebuilds again instead of serving a list that is already known to be stale.
         val startedAt = generation.get()
-        val previousWindow = window - 1
 
         val advertisements = HashMap<String, PairedDevice>()
         val packets = HashMap<String, PairedDevice>()
 
         for (device in devices()) {
             try {
+                if (window > 0L) {
+                    val prev = window - 1
+                    advertisements[
+                        advertisementId(device.csk, prev, device.hashAlgorithm).toHex()] = device
+                    packets[packetId(device.csk, prev, device.hashAlgorithm).toHex()] = device
+                }
                 advertisements[advertisementId(device.csk, window, device.hashAlgorithm).toHex()] =
                     device
-                advertisements[
-                    advertisementId(device.csk, previousWindow, device.hashAlgorithm).toHex()] =
-                    device
                 packets[packetId(device.csk, window, device.hashAlgorithm).toHex()] = device
-                packets[packetId(device.csk, previousWindow, device.hashAlgorithm).toHex()] = device
+                val next = window + 1
+                advertisements[advertisementId(device.csk, next, device.hashAlgorithm).toHex()] =
+                    device
+                packets[packetId(device.csk, next, device.hashAlgorithm).toHex()] = device
             } catch (e: Exception) {
                 // One pairing with an unusable CSK must not take the whole index down.
                 android.util.Log.e(

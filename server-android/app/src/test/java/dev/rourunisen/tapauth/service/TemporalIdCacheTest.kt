@@ -19,7 +19,7 @@ class TemporalIdCacheTest {
         ByteBuffer.allocate(16).put(seed).putLong(window).array()
 
     @Test
-    fun acceptsCurrentAndPreviousWindowAndRefusesTwoBackAndFuture() {
+    fun acceptsWindowToleranceAndRefusesTwoBackAndTwoAhead() {
         var window = 1_000L
         val scope = CoroutineScope(Dispatchers.Unconfined + SupervisorJob())
         val device = TemporalIdCache.CachedDevice("dev-1", byteArrayOf(1, 2, 3), 1)
@@ -37,17 +37,19 @@ class TemporalIdCacheTest {
 
             assertEquals(Pair(true, "dev-1"), cache.isValidTemporalId(fakeId(1, 1_000L)))
             assertEquals(Pair(true, "dev-1"), cache.isValidTemporalId(fakeId(1, 999L)))
+            assertEquals(Pair(true, "dev-1"), cache.isValidTemporalId(fakeId(1, 1_001L)))
 
             val twoBack = cache.isValidTemporalId(fakeId(1, 998L))
             assertFalse(twoBack.first)
             assertNull(twoBack.second)
 
-            val future = cache.isValidTemporalId(fakeId(1, 1_001L))
-            assertFalse(future.first)
-            assertNull(future.second)
+            val twoAhead = cache.isValidTemporalId(fakeId(1, 1_002L))
+            assertFalse(twoAhead.first)
+            assertNull(twoAhead.second)
 
             // Advancing across the 60s boundary accepts W+1 and W, and refuses W-1.
             window = 1_001L
+            assertEquals(Pair(true, "dev-1"), cache.isValidTemporalId(fakeId(1, 1_002L)))
             assertEquals(Pair(true, "dev-1"), cache.isValidTemporalId(fakeId(1, 1_001L)))
             assertEquals(Pair(true, "dev-1"), cache.isValidTemporalId(fakeId(1, 1_000L)))
             assertFalse(cache.isValidTemporalId(fakeId(1, 999L)).first)

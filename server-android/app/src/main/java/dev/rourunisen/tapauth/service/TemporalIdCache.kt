@@ -14,11 +14,11 @@ import kotlinx.coroutines.launch
  *
  * Per specification:
  * - Pre-calculate valid temporal_identifiers for all paired clients
- * - Cache exactly the current 60s window (`currentWindow`) and the immediately preceding 60s window
- *   (`currentWindow - 1`), matching the desktop's 120s validity budget
+ * - Cache `{currentWindow - 1, currentWindow, currentWindow + 1}` (60s windows), tolerating up to
+ *   60s of clock skew in either direction across a window boundary
  * - Check incoming packets against cache before attempting decryption
  * - Silently drop packets with invalid temporal IDs (including `currentWindow - 2` and
- *   `currentWindow + 1`)
+ *   `currentWindow + 2`)
  *
  * The precomputed ID set is refreshed when the 60s window rolls over (checked lazily on the first
  * packet of a new window, so a Doze-frozen coroutine loop can never leave it stale) and immediately
@@ -216,21 +216,20 @@ internal constructor(
         }
     }
 
-    /**
-     * Compute the valid temporal ID set for [devices] across the current and previous 60s windows.
-     */
+    /** Compute the valid temporal ID set for [devices] across `{W - 1, W, W + 1}`. */
     private fun computeValidIds(
         devices: List<CachedDevice>,
         currentWindow: Long,
     ): ConcurrentHashMap<String, String> {
-        val previousWindow = currentWindow - 1
         val newIds = ConcurrentHashMap<String, String>()
 
         for (device in devices) {
             try {
+                if (currentWindow > 0L) {
+                    newIds[temporalIdHex(device, currentWindow - 1)] = device.deviceId
+                }
                 newIds[temporalIdHex(device, currentWindow)] = device.deviceId
-
-                newIds[temporalIdHex(device, previousWindow)] = device.deviceId
+                newIds[temporalIdHex(device, currentWindow + 1)] = device.deviceId
             } catch (e: Exception) {
                 Log.w(TAG, "Failed to generate temporal IDs for device ${device.deviceId}", e)
             }

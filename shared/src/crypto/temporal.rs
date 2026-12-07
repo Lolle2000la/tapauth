@@ -93,14 +93,15 @@ pub fn generate_current_ble_temporal_identifier_with_alg(
     generate_ble_temporal_id_with_alg(csk, current_time_window()?, alg)
 }
 
-/// Compare `identifier` against the identifier derived for `window` and, unless
-/// `window` is `0`, for the previous window.
+/// Compare `identifier` against the identifier derived for `window`, `window - 1`
+/// (when `window > 0`), and `window + 1` (checked against overflow).
+///
+/// Accepting `W ± 1` tolerates up to 60 seconds of clock skew in either direction
+/// across a 60-second boundary without rejecting a valid prover.
 ///
 /// The comparison is constant time ([`ConstantTimeEq`]), so a mismatch cannot be
-/// told from a match by timing. A `window` of `0` has no previous window: an
-/// identifier that does not match the current one is simply not a match there
-/// (`Ok(false)`), never an error.
-fn verify_window_and_previous<const N: usize>(
+/// told from a match by timing.
+fn verify_window_tolerance<const N: usize>(
     window: u64,
     identifier: &[u8; N],
     derive: impl Fn(u64) -> Result<[u8; N], CryptoError>,
@@ -110,33 +111,43 @@ fn verify_window_and_previous<const N: usize>(
         return Ok(true);
     }
 
-    if window == 0 {
-        return Ok(false);
+    if window > 0 {
+        let previous = derive(window - 1)?;
+        if bool::from(identifier.ct_eq(&previous)) {
+            return Ok(true);
+        }
     }
-    let previous = derive(window - 1)?;
-    Ok(bool::from(identifier.ct_eq(&previous)))
+
+    if let Some(next_window) = window.checked_add(1) {
+        let next = derive(next_window)?;
+        if bool::from(identifier.ct_eq(&next)) {
+            return Ok(true);
+        }
+    }
+
+    Ok(false)
 }
 
-/// Verify a temporal identifier against the current and previous window using
+/// Verify a temporal identifier against `{W - 1, W, W + 1}` using
 /// the negotiated hash algorithm.
 pub fn verify_temporal_identifier_with_alg(
     csk: &ClientSymmetricKey,
     identifier: &[u8; 16],
     alg: HashAlgorithm,
 ) -> Result<bool, CryptoError> {
-    verify_window_and_previous(current_time_window()?, identifier, |window| {
+    verify_window_tolerance(current_time_window()?, identifier, |window| {
         generate_temporal_id_with_alg(csk, window, alg)
     })
 }
 
-/// Verify a BLE temporal identifier (10 bytes) against the current and previous
-/// window using the negotiated hash algorithm.
+/// Verify a BLE temporal identifier (10 bytes) against `{W - 1, W, W + 1}`
+/// using the negotiated hash algorithm.
 pub fn verify_ble_temporal_identifier_with_alg(
     csk: &ClientSymmetricKey,
     identifier: &[u8; 10],
     alg: HashAlgorithm,
 ) -> Result<bool, CryptoError> {
-    verify_window_and_previous(current_time_window()?, identifier, |window| {
+    verify_window_tolerance(current_time_window()?, identifier, |window| {
         generate_ble_temporal_id_with_alg(csk, window, alg)
     })
 }
@@ -242,8 +253,17 @@ mod tests {
             verify_temporal_identifier_with_alg(&csk, &previous, HashAlgorithm::Sha256).unwrap()
         );
 
+        let next = generate_temporal_id_with_alg(&csk, window + 1, HashAlgorithm::Sha256).unwrap();
+        assert!(verify_temporal_identifier_with_alg(&csk, &next, HashAlgorithm::Sha256).unwrap());
+
         let stale = generate_temporal_id_with_alg(&csk, window - 2, HashAlgorithm::Sha256).unwrap();
         assert!(!verify_temporal_identifier_with_alg(&csk, &stale, HashAlgorithm::Sha256).unwrap());
+
+        let far_future =
+            generate_temporal_id_with_alg(&csk, window + 2, HashAlgorithm::Sha256).unwrap();
+        assert!(
+            !verify_temporal_identifier_with_alg(&csk, &far_future, HashAlgorithm::Sha256).unwrap()
+        );
 
         // The BLE form follows the same window.
         let ble_current =
@@ -319,21 +339,21 @@ mod tests {
         // Window 0: the current window still matches, a different identifier is
         // `Ok(false)` and nothing underflows.
         let current_16 = generate_temporal_id_with_alg(&csk, 0, HashAlgorithm::Sha256).unwrap();
-        assert!(verify_window_and_previous(0, &current_16, |window| {
+        assert!(verify_window_tolerance(0, &current_16, |window| {
             generate_temporal_id_with_alg(&csk, window, HashAlgorithm::Sha256)
         })
         .unwrap());
-        assert!(!verify_window_and_previous(0, &wrong16, |window| {
+        assert!(!verify_window_tolerance(0, &wrong16, |window| {
             generate_temporal_id_with_alg(&csk, window, HashAlgorithm::Sha256)
         })
         .unwrap());
 
         let current_10 = generate_ble_temporal_id_with_alg(&csk, 0, HashAlgorithm::Sha256).unwrap();
-        assert!(verify_window_and_previous(0, &current_10, |window| {
+        assert!(verify_window_tolerance(0, &current_10, |window| {
             generate_ble_temporal_id_with_alg(&csk, window, HashAlgorithm::Sha256)
         })
         .unwrap());
-        assert!(!verify_window_and_previous(0, &wrong10, |window| {
+        assert!(!verify_window_tolerance(0, &wrong10, |window| {
             generate_ble_temporal_id_with_alg(&csk, window, HashAlgorithm::Sha256)
         })
         .unwrap());
