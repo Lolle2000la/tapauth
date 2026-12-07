@@ -1053,23 +1053,25 @@ impl Transport for BleTransport {
     }
 
     async fn finalize(&self) -> Result<(), AuthError> {
-        // Trigger immediate background shutdown if not yet started
+        // Run cleanup inline (with a bounded timeout) so the GATT registration
+        // and its process-wide owner permit are released before finalize()
+        // returns to the caller.
         if !self.shutdown_started.swap(true, Ordering::SeqCst) {
-            tracing::debug!("BLE transport: finalize called, scheduling immediate cleanup");
+            tracing::debug!("BLE transport: finalize called, shutting down");
             let adapter = self.adapter.clone();
             let adv_handle = self.adv_handle.clone();
             let gatt_handle = self.gatt_handle.clone();
             let connected_devices = self.connected_devices.clone();
-            tokio::spawn(async move {
-                if let Err(e) =
-                    BleTransport::do_shutdown(adapter, adv_handle, gatt_handle, connected_devices)
-                        .await
-                {
-                    tracing::warn!("BLE finalize shutdown failed: {}", e);
-                } else {
-                    tracing::trace!("BLE finalize shutdown completed");
-                }
-            });
+            match tokio::time::timeout(
+                Duration::from_secs(2),
+                BleTransport::do_shutdown(adapter, adv_handle, gatt_handle, connected_devices),
+            )
+            .await
+            {
+                Ok(Err(e)) => tracing::warn!("BLE finalize shutdown failed: {}", e),
+                Ok(Ok(())) => tracing::trace!("BLE finalize shutdown completed"),
+                Err(_) => tracing::warn!("BLE finalize shutdown timed out after 2s"),
+            }
         } else {
             tracing::trace!("BLE transport: finalize called, but shutdown already scheduled");
         }

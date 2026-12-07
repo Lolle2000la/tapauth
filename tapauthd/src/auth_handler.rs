@@ -69,15 +69,16 @@ type TransportHandles = (
 
 /// Parameters for awaiting authentication result
 #[cfg(feature = "ble")]
-struct AwaitAuthParams<'a> {
+struct AwaitAuthParams<'a, B: Transport, U: Transport> {
     ble_handle: tokio::task::JoinHandle<Result<(), AuthHandlerError>>,
     udp_handle: tokio::task::JoinHandle<Result<(), AuthHandlerError>>,
     cancel_rx: oneshot::Receiver<()>,
     ble_abort: tokio::task::AbortHandle,
     udp_abort: tokio::task::AbortHandle,
-    ble_transport: &'a Option<Arc<crate::transport::BleTransport>>,
-    udp_transport: &'a Arc<crate::transport::UdpTransport>,
+    ble_transport: &'a Option<Arc<B>>,
+    udp_transport: &'a Arc<U>,
     cancel_packet: &'a EncryptedPacket,
+    timeout_duration: Duration,
 }
 
 /// How long the `GrantConfirmation` task may hold the concluding transport
@@ -600,18 +601,19 @@ impl AuthSession {
             &wrapper,
         )?;
 
-        // Run authentication with timeout
+        // Run authentication with bounded deadline
         let timeout_duration = Duration::from_secs(timeout_seconds.unwrap_or(30) as u64);
 
-        let auth_result =
-            tokio::time::timeout(timeout_duration, self.try_parallel_authentication(&packet)).await;
+        let auth_result = self
+            .try_parallel_authentication(&packet, timeout_duration)
+            .await;
 
         match auth_result {
-            Ok(Ok(())) => Ok(self.response(
+            Ok(()) => Ok(self.response(
                 ipc::PamOutcome::Success,
                 format!("Authenticated user {} successfully", self.username),
             )),
-            Ok(Err(AuthHandlerError::ExplicitDenial)) => {
+            Err(AuthHandlerError::ExplicitDenial) => {
                 tracing::warn!(
                     "Authentication explicitly denied by user for: {}",
                     self.username
@@ -621,30 +623,18 @@ impl AuthSession {
                     "Authentication explicitly denied by user".to_string(),
                 ))
             }
-            Ok(Err(e)) => {
+            Err(AuthHandlerError::Timeout) => {
+                tracing::warn!("Authentication timeout for user {}", self.username);
+                Ok(self.response(
+                    ipc::PamOutcome::Timeout,
+                    "Authentication timeout".to_string(),
+                ))
+            }
+            Err(e) => {
                 tracing::error!("Authentication failed: {}", e);
                 Ok(self.response(
                     ipc::PamOutcome::Ignore,
                     format!("Authentication failed: {}", e),
-                ))
-            }
-            Err(_) => {
-                tracing::warn!("Authentication timeout for user {}", self.username);
-                // Multicast AuthenticationCancel so servers stop retransmitting
-                if let Ok(cancel_packet) = self.create_cancel_packet() {
-                    if self.transports.network {
-                        let udp_socket = self.state.udp_socket.clone();
-                        let toml_config = shared::config::TapAuthConfig::load();
-                        let port = toml_config.udp_port;
-                        tokio::spawn(async move {
-                            let transport = UdpTransport::from_socket(udp_socket, port);
-                            let _ = transport.send_cancel(&cancel_packet).await;
-                        });
-                    }
-                }
-                Ok(self.response(
-                    ipc::PamOutcome::Timeout,
-                    "Authentication timeout".to_string(),
                 ))
             }
         }
@@ -654,6 +644,7 @@ impl AuthSession {
     async fn try_parallel_authentication(
         &mut self,
         packet: &EncryptedPacket,
+        timeout_duration: Duration,
     ) -> Result<(), AuthHandlerError> {
         let temporal_id = generate_current_ble_temporal_identifier_with_alg(
             self.state
@@ -675,23 +666,47 @@ impl AuthSession {
         // Pre-compute cancel packet
         let cancel_packet = self.create_cancel_packet()?;
 
+        self.race_transports(
+            &ble_transport,
+            &udp_transport,
+            packet,
+            cancel_rx,
+            &cancel_packet,
+            timeout_duration,
+        )
+        .await
+    }
+
+    #[cfg(feature = "ble")]
+    async fn race_transports<
+        B: Transport + Send + Sync + 'static,
+        U: Transport + Send + Sync + 'static,
+    >(
+        &self,
+        ble_transport: &Option<Arc<B>>,
+        udp_transport: &Arc<U>,
+        packet: &EncryptedPacket,
+        cancel_rx: oneshot::Receiver<()>,
+        cancel_packet: &EncryptedPacket,
+        timeout_duration: Duration,
+    ) -> Result<(), AuthHandlerError> {
         // Spawn authentication tasks
-        let (ble_handle, udp_handle) =
-            self.spawn_auth_tasks(&ble_transport, &udp_transport, packet);
+        let (ble_handle, udp_handle) = self.spawn_auth_tasks(ble_transport, udp_transport, packet);
 
         let ble_abort = ble_handle.abort_handle();
         let udp_abort = udp_handle.abort_handle();
 
-        // Wait for first success, both failures, or cancellation
+        // Wait for first success, both failures, cancellation, or deadline
         self.await_auth_result(AwaitAuthParams {
             ble_handle,
             udp_handle,
             cancel_rx,
             ble_abort,
             udp_abort,
-            ble_transport: &ble_transport,
-            udp_transport: &udp_transport,
-            cancel_packet: &cancel_packet,
+            ble_transport,
+            udp_transport,
+            cancel_packet,
+            timeout_duration,
         })
         .await
     }
@@ -781,10 +796,13 @@ impl AuthSession {
     }
 
     #[cfg(feature = "ble")]
-    fn spawn_auth_tasks(
+    fn spawn_auth_tasks<
+        B: Transport + Send + Sync + 'static,
+        U: Transport + Send + Sync + 'static,
+    >(
         &self,
-        ble_transport: &Option<Arc<crate::transport::BleTransport>>,
-        udp_transport: &Arc<crate::transport::UdpTransport>,
+        ble_transport: &Option<Arc<B>>,
+        udp_transport: &Arc<U>,
         packet: &EncryptedPacket,
     ) -> TransportHandles {
         let run = Arc::new(self.run_params());
@@ -842,7 +860,13 @@ impl AuthSession {
     /// plain `.await` would silently drop `PamCancelRequest` until the session
     /// timed out.
     #[cfg(feature = "ble")]
-    async fn await_auth_result(&self, params: AwaitAuthParams<'_>) -> Result<(), AuthHandlerError> {
+    async fn await_auth_result<
+        B: Transport + Send + Sync + 'static,
+        U: Transport + Send + Sync + 'static,
+    >(
+        &self,
+        params: AwaitAuthParams<'_, B, U>,
+    ) -> Result<(), AuthHandlerError> {
         let AwaitAuthParams {
             mut ble_handle,
             mut udp_handle,
@@ -852,13 +876,16 @@ impl AuthSession {
             ble_transport,
             udp_transport,
             cancel_packet,
+            timeout_duration,
         } = params;
 
         // Non-terminal transport failures (disabled by configuration, timeouts,
         // panics) hand control to the remaining transport; the loop keeps the
-        // cancel branch live throughout.
+        // cancel and deadline branches live throughout.
         let mut ble_failed = false;
         let mut udp_failed = false;
+        let deadline = tokio::time::sleep(timeout_duration);
+        tokio::pin!(deadline);
 
         loop {
             if ble_failed && udp_failed {
@@ -867,6 +894,20 @@ impl AuthSession {
                 return Err(AuthHandlerError::Denied);
             }
             tokio::select! {
+                _ = &mut deadline => {
+                    ble_abort.abort();
+                    udp_abort.abort();
+                    let _ = ble_handle.await;
+                    let _ = udp_handle.await;
+                    if let Some(ble) = ble_transport {
+                        let _ = ble.finalize().await;
+                    }
+                    if self.transports.network {
+                        let _ = udp_transport.send_cancel(cancel_packet).await;
+                        let _ = udp_transport.finalize().await;
+                    }
+                    return Err(AuthHandlerError::Timeout);
+                }
                 result = &mut ble_handle, if !ble_failed => {
                     match result {
                         Ok(Ok(())) => {
@@ -963,11 +1004,14 @@ impl AuthSession {
     /// calls `finalize` on it. The decision itself is the [`success_teardown`]
     /// table; this function only applies it.
     #[cfg(feature = "ble")]
-    async fn multicast_cancel_on_success(
+    async fn multicast_cancel_on_success<
+        B: Transport + Send + Sync + 'static,
+        U: Transport + Send + Sync + 'static,
+    >(
         &self,
         winner: WinningTransport,
-        ble_transport: &Option<Arc<crate::transport::BleTransport>>,
-        udp_transport: &Arc<crate::transport::UdpTransport>,
+        ble_transport: &Option<Arc<B>>,
+        udp_transport: &Arc<U>,
         cancel_packet: &EncryptedPacket,
     ) {
         // Both grant paths funnel through here, so this is the one line that
@@ -994,11 +1038,14 @@ impl AuthSession {
     /// the same reason as in [`Self::multicast_cancel_on_success`]. The decision
     /// is the [`denial_teardown`] table; this function only applies it.
     #[cfg(feature = "ble")]
-    async fn cleanup_transports(
+    async fn cleanup_transports<
+        B: Transport + Send + Sync + 'static,
+        U: Transport + Send + Sync + 'static,
+    >(
         &self,
         winner: WinningTransport,
-        ble_transport: &Option<Arc<crate::transport::BleTransport>>,
-        udp_transport: &Arc<crate::transport::UdpTransport>,
+        ble_transport: &Option<Arc<B>>,
+        udp_transport: &Arc<U>,
         cancel_packet: &EncryptedPacket,
     ) {
         self.dismiss_losing_transports(
@@ -1013,11 +1060,14 @@ impl AuthSession {
     /// Apply a [`Teardown`] decision to the transports that no longer own the
     /// session.
     #[cfg(feature = "ble")]
-    async fn dismiss_losing_transports(
+    async fn dismiss_losing_transports<
+        B: Transport + Send + Sync + 'static,
+        U: Transport + Send + Sync + 'static,
+    >(
         &self,
         teardown: Teardown,
-        ble_transport: &Option<Arc<crate::transport::BleTransport>>,
-        udp_transport: &Arc<crate::transport::UdpTransport>,
+        ble_transport: &Option<Arc<B>>,
+        udp_transport: &Arc<U>,
         cancel_packet: &EncryptedPacket,
     ) {
         if let Some(ble) = ble_transport {
@@ -1040,12 +1090,15 @@ impl AuthSession {
     }
 
     #[cfg(feature = "ble")]
-    async fn handle_cancellation(
+    async fn handle_cancellation<
+        B: Transport + Send + Sync + 'static,
+        U: Transport + Send + Sync + 'static,
+    >(
         &self,
         ble_abort: tokio::task::AbortHandle,
         udp_abort: tokio::task::AbortHandle,
-        ble_transport: &Option<Arc<crate::transport::BleTransport>>,
-        udp_transport: &Arc<crate::transport::UdpTransport>,
+        ble_transport: &Option<Arc<B>>,
+        udp_transport: &Arc<U>,
         cancel_packet: &EncryptedPacket,
     ) -> Result<(), AuthHandlerError> {
         let rid = self.request_id.as_deref().unwrap_or("-");
@@ -1062,21 +1115,17 @@ impl AuthSession {
             let _ = udp_transport.send_cancel(cancel_packet).await;
         }
 
-        // Disconnect BLE clients (non-blocking)
+        // Abort tasks before releasing transports
+        ble_abort.abort();
+        udp_abort.abort();
+
+        // Disconnect BLE clients before answering
         if let Some(ble) = ble_transport {
-            tracing::debug!("Disconnecting BLE clients (background)");
-            let ble = ble.clone();
-            tokio::spawn(async move {
-                let _ = ble.finalize().await;
-            });
+            let _ = ble.finalize().await;
         }
 
         // Give network stack time to transmit packets
         tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
-
-        // Abort the tasks
-        ble_abort.abort();
-        udp_abort.abort();
 
         Err(AuthHandlerError::Denied)
     }
@@ -1085,13 +1134,27 @@ impl AuthSession {
     async fn try_parallel_authentication(
         &mut self,
         packet: &EncryptedPacket,
+        timeout_duration: Duration,
     ) -> Result<(), AuthHandlerError> {
         let toml_config = shared::config::TapAuthConfig::load();
         let transport =
             UdpTransport::from_socket(self.state.udp_socket.clone(), toml_config.udp_port);
         let transport_arc = Arc::new(transport);
         let run = Arc::new(self.run_params());
-        let result = Self::authenticate_with_transport(transport_arc, packet, run).await;
+        let cancel_packet = self.create_cancel_packet()?;
+        let result = match tokio::time::timeout(
+            timeout_duration,
+            Self::authenticate_with_transport(transport_arc.clone(), packet, run),
+        )
+        .await
+        {
+            Ok(inner) => inner,
+            Err(_) => {
+                let _ = transport_arc.send_cancel(&cancel_packet).await;
+                let _ = transport_arc.finalize().await;
+                Err(AuthHandlerError::Timeout)
+            }
+        };
         if result.is_ok() {
             // Same phrase as the dual-transport build's grant line in
             // `multicast_cancel_on_success` (E2E Phases 3 and 4 match it): with
@@ -2590,6 +2653,167 @@ mod tests {
         assert!(
             still_waiting,
             "the session concluded inside the window, so nothing was measured"
+        );
+    }
+
+    #[cfg(feature = "ble")]
+    struct PermitAndLateGrantTransport {
+        permit: std::sync::Mutex<Option<tokio::sync::OwnedMutexGuard<()>>>,
+        late_rx: Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<EncryptedPacket>>>,
+        finalized: std::sync::atomic::AtomicBool,
+    }
+
+    #[cfg(feature = "ble")]
+    impl PermitAndLateGrantTransport {
+        fn new(
+            permit_mutex: Arc<tokio::sync::Mutex<()>>,
+        ) -> (
+            Arc<Self>,
+            tokio::sync::mpsc::UnboundedSender<EncryptedPacket>,
+        ) {
+            let guard = permit_mutex.try_lock_owned().expect("permit must be free");
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            (
+                Arc::new(Self {
+                    permit: std::sync::Mutex::new(Some(guard)),
+                    late_rx: Mutex::new(Some(rx)),
+                    finalized: std::sync::atomic::AtomicBool::new(false),
+                }),
+                tx,
+            )
+        }
+    }
+
+    #[cfg(feature = "ble")]
+    impl Transport for PermitAndLateGrantTransport {
+        async fn send_request(&self, _packet: &EncryptedPacket) -> Result<(), AuthHandlerError> {
+            Ok(())
+        }
+
+        async fn receive_response(
+            &self,
+            timeout: Duration,
+            _csk_meta: &CskMetadata,
+        ) -> Result<ReceiveResult, AuthHandlerError> {
+            let mut rx_guard = self.late_rx.lock().await;
+            let Some(rx) = rx_guard.as_mut() else {
+                tokio::time::sleep(timeout).await;
+                return Ok(ReceiveResult::Timeout);
+            };
+            match tokio::time::timeout(timeout, rx.recv()).await {
+                Ok(Some(packet)) => Ok(ReceiveResult::Response(
+                    packet,
+                    std::net::SocketAddr::from(([127, 0, 0, 2], 41_000)),
+                )),
+                _ => Ok(ReceiveResult::Timeout),
+            }
+        }
+
+        async fn send_confirmation(
+            &self,
+            _packet: &EncryptedPacket,
+            _csk_meta: &CskMetadata,
+        ) -> Result<(), AuthHandlerError> {
+            Ok(())
+        }
+
+        async fn send_cancel(&self, _packet: &EncryptedPacket) -> Result<(), AuthHandlerError> {
+            Ok(())
+        }
+
+        async fn finalize(&self) -> Result<(), AuthHandlerError> {
+            self.finalized.store(true, Ordering::SeqCst);
+            let _ = self.permit.lock().unwrap().take();
+            Ok(())
+        }
+    }
+
+    #[cfg(feature = "ble")]
+    #[tokio::test]
+    async fn deadline_aborts_transports_and_releases_permit_before_answering() {
+        let (phone_a, _phone_b, key_a, _key_b) = two_phones();
+        let mut paired = HashMap::new();
+        paired.insert("phone-a".to_string(), phone_a);
+        let state = Arc::new(test_state(paired.clone()).await);
+        let csk = state.csk.clone().unwrap();
+        let mut session1 =
+            AuthSession::new(state.clone(), "bob".to_string(), caller(), true).unwrap();
+        session1.authorize(&paired);
+        let csk_meta = session1.csk_meta;
+        let permit_mutex = Arc::new(tokio::sync::Mutex::new(()));
+        let (ble1, late_tx1) = PermitAndLateGrantTransport::new(permit_mutex.clone());
+        let (udp1, _udp_tx1) =
+            PermitAndLateGrantTransport::new(Arc::new(tokio::sync::Mutex::new(())));
+        let req1 = create_encrypted_packet_with_csk_nonce(
+            &csk,
+            csk_meta.symmetric_algorithm,
+            csk_meta.hash_algorithm,
+            &wrap_auth_request(create_auth_request("bob", "host").unwrap()),
+        )
+        .unwrap();
+        let cancel1 = session1.create_cancel_packet().unwrap();
+        let (_cancel_tx1, cancel_rx1) = oneshot::channel();
+
+        let res1 = session1
+            .race_transports(
+                &Some(ble1.clone()),
+                &udp1,
+                &req1,
+                cancel_rx1,
+                &cancel1,
+                Duration::from_millis(20),
+            )
+            .await;
+        assert!(matches!(res1, Err(AuthHandlerError::Timeout)));
+        assert!(
+            ble1.finalized.load(Ordering::SeqCst),
+            "BLE transport must be finalized before Timeout returns"
+        );
+        assert!(
+            permit_mutex.try_lock().is_ok(),
+            "BLE permit must be free immediately when Timeout returns"
+        );
+
+        // Send a late grant to the expired attempt; it must not block or affect attempt 2.
+        let late_grant_wrapper = create_signed_auth_grant(session1.challenge, &key_a).unwrap();
+        let late_grant = create_encrypted_packet_with_csk_nonce(
+            &csk,
+            csk_meta.symmetric_algorithm,
+            csk_meta.hash_algorithm,
+            &late_grant_wrapper,
+        )
+        .unwrap();
+        let _ = late_tx1.send(late_grant);
+
+        let (ble2, ble_tx2) = PermitAndLateGrantTransport::new(permit_mutex.clone());
+        let (udp2, _udp_tx2) =
+            PermitAndLateGrantTransport::new(Arc::new(tokio::sync::Mutex::new(())));
+        let mut session2 = AuthSession::new(state, "bob".to_string(), caller(), true).unwrap();
+        session2.authorize(&paired);
+        let grant2 = create_encrypted_packet_with_csk_nonce(
+            &csk,
+            csk_meta.symmetric_algorithm,
+            csk_meta.hash_algorithm,
+            &create_signed_auth_grant(session2.challenge, &key_a).unwrap(),
+        )
+        .unwrap();
+        ble_tx2.send(grant2).unwrap();
+        let cancel2 = session2.create_cancel_packet().unwrap();
+        let (_cancel_tx2, cancel_rx2) = oneshot::channel();
+
+        let res2 = session2
+            .race_transports(
+                &Some(ble2.clone()),
+                &udp2,
+                &req1,
+                cancel_rx2,
+                &cancel2,
+                Duration::from_secs(2),
+            )
+            .await;
+        assert!(
+            res2.is_ok(),
+            "attempt 2 must succeed after attempt 1 timed out"
         );
     }
 }
