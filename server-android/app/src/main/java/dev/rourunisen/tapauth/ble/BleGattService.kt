@@ -51,6 +51,7 @@ class BleGattService : Service() {
 
     companion object {
         private const val TAG = "BleGattService"
+        private const val MAX_IN_FLIGHT_BLE_COMMANDS = 16
         // Use the global shared notification ID to avoid duplicate notifications
         private const val NOTIFICATION_ID =
             dev.rourunisen.tapauth.TapAuthApplication.FOREGROUND_NOTIFICATION_ID
@@ -175,6 +176,11 @@ class BleGattService : Service() {
         )
 
     private val serviceScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    private val bleCommandSemaphore = java.util.concurrent.Semaphore(MAX_IN_FLIGHT_BLE_COMMANDS)
+    private val bleCommandDropLogGate =
+        dev.rourunisen.tapauth.service.DropLogGate(60_000L) {
+            android.os.SystemClock.elapsedRealtime()
+        }
 
     /**
      * The answer built for an in-flight BLE challenge, held until the Client confirms it.
@@ -504,7 +510,27 @@ class BleGattService : Service() {
                         )
                         // handleIncomingBleMessage verifies the WrapperMessage signature before
                         // acting, so an unverified AuthenticationCancel is ignored there.
-                        serviceScope.launch { handleIncomingBleMessage(gatt, value) }
+                        if (!bleCommandSemaphore.tryAcquire()) {
+                            if (bleCommandDropLogGate.shouldLog()) {
+                                Log.w(
+                                    TAG,
+                                    "Too many in-flight BLE command messages, dropping notification",
+                                )
+                            }
+                            return
+                        }
+                        try {
+                            serviceScope.launch {
+                                try {
+                                    handleIncomingBleMessage(gatt, value)
+                                } finally {
+                                    bleCommandSemaphore.release()
+                                }
+                            }
+                        } catch (t: Throwable) {
+                            bleCommandSemaphore.release()
+                            throw t
+                        }
                     }
                     else -> Log.d(TAG, "Ignoring notification for ${characteristic.uuid}")
                 }
@@ -1966,15 +1992,16 @@ class BleGattService : Service() {
         val temporalIdHex = temporalId.toHex()
         Log.i(TAG, "Scan result: temporal ID ${temporalIdHex.take(20)}... (RSSI: ${rssi}dBm)")
 
-        serviceScope.launch {
-            // One map read: the index already holds the current and previous window's identifiers.
-            val matchedDevice = temporalIdIndex.lookupAdvertisement(temporalIdHex)
-            if (matchedDevice != null) {
-                Log.i(TAG, "Temporal ID matches paired device, connecting...")
+        // Inline O(1) lookup on the receiving thread so non-matching advertisements never spawn a
+        // coroutine.
+        val matchedDevice = temporalIdIndex.lookupAdvertisement(temporalIdHex)
+        if (matchedDevice != null) {
+            Log.i(TAG, "Temporal ID matches paired device, connecting...")
+            serviceScope.launch {
                 withContext(Dispatchers.Main) { connectToClient(device) }
-            } else {
-                Log.d(TAG, "Temporal ID does not match any paired device")
             }
+        } else {
+            Log.d(TAG, "Temporal ID does not match any paired device")
         }
     }
 

@@ -50,6 +50,7 @@ class AuthenticationService : Service() {
     private val transportLockManager = TransportLockManager.getInstance()
     private val requestRateLimiter = RequestRateLimiter.getInstance()
     private lateinit var temporalIdCache: TemporalIdCache
+    private lateinit var inboundPacketGate: InboundPacketGate
     private lateinit var appConfig: dev.rourunisen.tapauth.data.AppConfiguration
     private var connectivityManager: ConnectivityManager? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
@@ -141,6 +142,17 @@ class AuthenticationService : Service() {
         keypairRepository = dev.rourunisen.tapauth.data.KeypairRepository(this)
         appConfig = dev.rourunisen.tapauth.data.AppConfiguration.getInstance(this)
         temporalIdCache = TemporalIdCache(deviceRepository, serviceScope)
+        inboundPacketGate =
+            InboundPacketGate(
+                nowMs = { android.os.SystemClock.elapsedRealtime() },
+                onDropLog = { message -> Log.w(TAG, message) },
+                extractTemporalId = { data -> extractTemporalIdFromPacket(data) },
+                lookupTemporalId = { temporalId ->
+                    val (isValid, deviceId) = temporalIdCache.isValidTemporalId(temporalId)
+                    if (isValid) deviceId else null
+                },
+                launchWork = { block -> serviceScope.launch { block() } },
+            )
 
         // Start as foreground immediately to prevent ForegroundServiceDidNotStartInTimeException
         // This is critical on Android 12+ when started via startForegroundService()
@@ -328,7 +340,9 @@ class AuthenticationService : Service() {
                                 "Will respond to ${senderAddress.hostAddress}:${appConfig.udpPort} (configured port)",
                             )
 
-                            launch { handleIncomingPacket(data, senderAddress, senderPort) }
+                            inboundPacketGate.submit(data) { deviceId ->
+                                handleIncomingPacket(data, senderAddress, senderPort, deviceId)
+                            }
                         } catch (e: SocketException) {
                             break
                         } catch (e: Exception) {
@@ -526,56 +540,22 @@ class AuthenticationService : Service() {
         }
     }
 
-    /** Handle incoming packet and route to appropriate handler based on message type */
+    /** Handle incoming packet after temporal-ID gate validation and route to handler. */
     @Suppress("UNUSED_PARAMETER")
     private suspend fun handleIncomingPacket(
         data: ByteArray,
         senderAddress: InetAddress,
         senderPort: Int,
+        deviceId: String,
     ) {
         try {
             Log.d(
                 TAG,
-                "Processing packet (${data.size} bytes) from ${senderAddress.hostAddress}:$senderPort",
+                "Processing packet (${data.size} bytes) from ${senderAddress.hostAddress}:$senderPort for device: $deviceId",
             )
 
-            // Step 0: Pre-authentication DoS mitigation
-            // Extract temporal_identifier from EncryptedPacket and check against cache
-            // This avoids expensive decryption on invalid packets
-            if (data.size < 16) {
-                Log.w(TAG, "Packet too small, dropping")
-                return
-            }
-
-            // EncryptedPacket has temporal_identifier as first field (16 bytes)
-            // We need to parse the protobuf to extract it properly
-            val temporalId =
-                try {
-                    extractTemporalIdFromPacket(data)
-                } catch (e: Exception) {
-                    Log.w(TAG, "Failed to extract temporal ID", e)
-                    return
-                }
-
-            if (temporalId == null) {
-                Log.w(TAG, "No temporal ID in packet, dropping")
-                return
-            }
-
-            // Check temporal ID cache (O(1) lookup)
-            val (isValid, deviceId) = temporalIdCache.isValidTemporalId(temporalId)
-            if (!isValid) {
-                Log.w(TAG, "Invalid temporal ID, silently dropping packet (DoS mitigation)")
-                return
-            }
-
-            Log.d(TAG, "Temporal ID valid for device: $deviceId")
-
-            // Now we know it's from a paired device, proceed with full decryption
-            // and message routing
-
             // Get the device
-            val device = deviceRepository.getPairedDevice(deviceId!!)
+            val device = deviceRepository.getPairedDevice(deviceId)
             if (device == null) {
                 Log.w(TAG, "Device not found: $deviceId")
                 return
