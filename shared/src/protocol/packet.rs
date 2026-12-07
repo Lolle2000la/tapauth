@@ -665,4 +665,27 @@ mod protobuf_tests {
         assert_eq!(confirmation.payload_type, 4);
         assert_eq!(cancel.payload_type, 5);
     }
+
+    #[test]
+    fn a_packet_carries_the_current_windows_identifier() {
+        let csk = ClientSymmetricKey::generate().unwrap();
+        let cancel = wrap_auth_cancel(AuthenticationCancel {
+            challenge: vec![0x7Au8; 32],
+        });
+        let packet = create_encrypted_packet_with_csk_nonce(
+            &csk,
+            SymmetricAlgorithm::Aes256Gcm,
+            HashAlgorithm::Sha256,
+            &cancel,
+        )
+        .unwrap();
+
+        let expected = crate::crypto::generate_temporal_id_with_alg(
+            &csk,
+            crate::crypto::current_time_window().unwrap(),
+            HashAlgorithm::Sha256,
+        )
+        .unwrap();
+        assert_eq!(packet.temporal_identifier.as_slice(), expected.as_slice());
+    }
 }

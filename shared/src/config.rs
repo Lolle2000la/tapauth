@@ -1241,4 +1241,22 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn a_world_readable_key_file_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let scratch = ScratchStateDir::new("world-readable-csk");
+        fs::set_permissions(&scratch.path, fs::Permissions::from_mode(0o700)).unwrap();
+        let manager = scratch.manager();
+
+        let csk_path = scratch.path.join(CLIENT_SYMMETRIC_KEY_FILE);
+        fs::write(&csk_path, [0x42u8; 32]).unwrap();
+        fs::set_permissions(&csk_path, fs::Permissions::from_mode(0o644)).unwrap();
+
+        assert!(
+            matches!(manager.load_csk(), Err(ConfigError::InsufficientPermissions)),
+            "a 0644 key file must be refused by read_secure_file"
+        );
+    }
 }
