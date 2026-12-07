@@ -666,6 +666,30 @@ pub(crate) async fn open_pairing_firewall(
     open_firewall_port(port).await
 }
 
+/// Maximum time allowed for opening the pairing firewall port before aborting.
+const FIREWALL_SETUP_TIMEOUT: Duration = Duration::from_secs(10);
+
+async fn open_firewall_port_with_timeout<F, Fut>(
+    op: F,
+    timeout_duration: Duration,
+) -> Result<Option<Arc<FirewallGuard>>, FirewallError>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<Option<Arc<FirewallGuard>>, FirewallError>>,
+{
+    tokio::time::timeout(timeout_duration, op())
+        .await
+        .map_err(|_| {
+            FirewallError::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!(
+                    "opening the pairing firewall port timed out after {}s",
+                    timeout_duration.as_secs()
+                ),
+            ))
+        })?
+}
+
 /// Program the firewall from the blocking pool.
 ///
 /// `FirewallGuard::new` shells out to `iptables`/`ufw`/`firewall-cmd`, which
@@ -673,15 +697,21 @@ pub(crate) async fn open_pairing_firewall(
 /// stalls every other task it is driving (including the pairing session that is
 /// waiting for this very call).
 async fn open_firewall_port(port: u16) -> Result<Option<Arc<FirewallGuard>>, FirewallError> {
-    tokio::task::spawn_blocking(move || FirewallGuard::new(port, FirewallProtocol::Udp))
-        .await
-        .map_err(|e| {
-            FirewallError::Io(std::io::Error::other(format!(
-                "the firewall task failed: {}",
-                e
-            )))
-        })?
-        .map(Some)
+    open_firewall_port_with_timeout(
+        || async move {
+            tokio::task::spawn_blocking(move || FirewallGuard::new(port, FirewallProtocol::Udp))
+                .await
+                .map_err(|e| {
+                    FirewallError::Io(std::io::Error::other(format!(
+                        "the firewall task failed: {}",
+                        e
+                    )))
+                })?
+                .map(Some)
+        },
+        FIREWALL_SETUP_TIMEOUT,
+    )
+    .await
 }
 
 /// The algorithms an existing CSK is already committed to, if any.
@@ -2752,6 +2782,32 @@ mod tests {
         assert_eq!(firewalls.load(Ordering::SeqCst), 1);
         assert!(ports.udp.is_some());
         assert_ne!(ports.local_port, 0);
+    }
+
+    #[tokio::test]
+    async fn setup_pairing_ports_times_out_when_firewall_hangs() {
+        let bind_ok = || async { UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await };
+        let hanging_firewall = |_port: u16| {
+            open_firewall_port_with_timeout(
+                std::future::pending::<Result<Option<Arc<FirewallGuard>>, FirewallError>>,
+                Duration::from_millis(20),
+            )
+        };
+        let Err(err) = open_transports(
+            EnabledTransports::new(true, false),
+            bind_ok,
+            hanging_firewall,
+        )
+        .await
+        else {
+            panic!("a wedged firewall call must time out rather than hang StartPairing");
+        };
+        match err {
+            TransportSetupError::Firewall(FirewallError::Io(io_err)) => {
+                assert_eq!(io_err.kind(), std::io::ErrorKind::TimedOut);
+            }
+            other => panic!("expected timed-out Firewall error, got: {other}"),
+        }
     }
 
     /// The config toggles map straight onto the transport decision, and a build

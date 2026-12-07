@@ -30,7 +30,9 @@ use super::response::{
 /// decision without a config file.
 pub(super) async fn handle_start_pairing(
     daemon: &Arc<DaemonState>,
+    daemon_lock: &tokio::sync::RwLock<Arc<DaemonState>>,
     pairing_state: &Arc<Mutex<Option<PairingState>>>,
+    mutation_lock: &Mutex<()>,
     transports: EnabledTransports,
 ) -> ipc::AdminResponse {
     // A session with neither transport can never be reached: no UDP socket is
@@ -48,15 +50,40 @@ pub(super) async fn handle_start_pairing(
     // The Ed25519 keypair identifies this client to the server during pairing.
     // It MUST be the daemon's persistent keypair — otherwise the server stores
     // a transient public key and subsequent auth requests fail signature verification.
+    //
+    // Only acquire `mutation_lock` if the keypair does not yet exist on disk
+    // (fresh install), and drop it before binding sockets / firewall / BLE so a
+    // slow firewall or BlueZ setup never starves unrelated admin operations.
     let keypair = match daemon.config_manager.load_keypair() {
         Ok(kp) => kp,
         Err(shared::config::ConfigError::InvalidConfig) => {
-            match daemon.config_manager.generate_and_save_keypair() {
+            let _guard = mutation_lock.lock().await;
+            match daemon.config_manager.load_keypair() {
                 Ok(kp) => kp,
+                Err(shared::config::ConfigError::InvalidConfig) => {
+                    let kp = match daemon.config_manager.generate_and_save_keypair() {
+                        Ok(kp) => kp,
+                        Err(e) => {
+                            return err_resp(
+                                ipc::AdminStatus::AdminError,
+                                format!("Keypair generation failed: {}", e),
+                            )
+                        }
+                    };
+                    let (new_daemon, reload_errors) = daemon.reload();
+                    *daemon_lock.write().await = new_daemon;
+                    if !reload_errors.is_empty() {
+                        tracing::warn!(
+                            "Daemon state reload reported errors after keypair generation: {}",
+                            reload_errors.join("; ")
+                        );
+                    }
+                    kp
+                }
                 Err(e) => {
                     return err_resp(
                         ipc::AdminStatus::AdminError,
-                        format!("Keypair generation failed: {}", e),
+                        format!("Failed to load keypair: {}", e),
                     )
                 }
             }

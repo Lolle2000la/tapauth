@@ -106,7 +106,11 @@ struct AwaitAuthParams<'a, B: Transport, U: Transport> {
 /// controller. It is a bound, not a schedule: the task owns the transport's
 /// lifetime, so a hung `notify` must not leave the GATT application and the
 /// advertisement registered.
-const CONFIRMATION_LIFETIME: Duration = Duration::from_secs(2);
+const CONFIRMATION_LIFETIME: Duration = Duration::from_secs(3);
+
+/// Maximum number of extra `GrantConfirmation` resends triggered by
+/// retransmitted `AuthGrant`/`AuthDenial` responses during [`CONFIRMATION_LIFETIME`].
+const MAX_EXTRA_CONFIRMATION_RESENDS: usize = 3;
 
 /// Which transport delivered the answer that concluded the session.
 #[cfg(feature = "ble")]
@@ -656,6 +660,12 @@ impl AuthSession {
         let timeout_duration = clamp_pam_timeout(timeout_seconds, daemon_timeout);
         let deadline = tokio::time::Instant::now() + timeout_duration;
 
+        // Register the cancel handler before firewall / transport setup so an
+        // early PamCancelRequest is never dropped while iptables or BlueZ is
+        // still starting.
+        let (cancel_tx, mut cancel_rx) = oneshot::channel();
+        self.register_cancel_handler(cancel_tx).await;
+
         // Open firewall port for the duration of this authentication attempt.
         // The guard auto-closes the port when dropped (i.e. when auth finishes,
         // times out, or is cancelled), keeping the port closed when idle.
@@ -668,33 +678,44 @@ impl AuthSession {
             }
         };
         let _fw_guard = if self.transports.network {
-            match tokio::time::timeout_at(
-                deadline,
-                tokio::task::spawn_blocking(move || FirewallGuard::new(port, FwProtocol::Udp)),
-            )
-            .await
-            {
-                Ok(Ok(Ok(g))) => Some(g),
-                Ok(Ok(Err(e))) => {
-                    tracing::warn!(
-                        "Failed to open firewall port for auth (continuing anyway): {}",
-                        e
+            tokio::select! {
+                biased;
+                _ = &mut cancel_rx => {
+                    tracing::info!(
+                        "Authentication cancelled during firewall setup (user={})",
+                        log_safe_username(&self.username)
                     );
-                    None
-                }
-                Ok(Err(e)) => {
-                    tracing::warn!(
-                        "Failed to join firewall port opening task (continuing anyway): {}",
-                        e
-                    );
-                    None
-                }
-                Err(_) => {
-                    tracing::warn!("Timed out opening firewall port for auth");
                     return Ok(self.response(
-                        ipc::PamOutcome::Timeout,
-                        "Authentication timeout".to_string(),
+                        ipc::PamOutcome::Ignore,
+                        "Authentication cancelled".to_string(),
                     ));
+                }
+                fw_res = tokio::time::timeout_at(
+                    deadline,
+                    tokio::task::spawn_blocking(move || FirewallGuard::new(port, FwProtocol::Udp)),
+                ) => match fw_res {
+                    Ok(Ok(Ok(g))) => Some(g),
+                    Ok(Ok(Err(e))) => {
+                        tracing::warn!(
+                            "Failed to open firewall port for auth (continuing anyway): {}",
+                            e
+                        );
+                        None
+                    }
+                    Ok(Err(e)) => {
+                        tracing::warn!(
+                            "Failed to join firewall port opening task (continuing anyway): {}",
+                            e
+                        );
+                        None
+                    }
+                    Err(_) => {
+                        tracing::warn!("Timed out opening firewall port for auth");
+                        return Ok(self.response(
+                            ipc::PamOutcome::Timeout,
+                            "Authentication timeout".to_string(),
+                        ));
+                    }
                 }
             }
         } else {
@@ -724,7 +745,9 @@ impl AuthSession {
             .unwrap_or_else(|| unreachable!("keypair checked in health check"));
         sign_wrapper_message(&mut wrapper, keypair)?;
 
-        let auth_result = self.try_parallel_authentication(&wrapper, deadline).await;
+        let auth_result = self
+            .try_parallel_authentication(&wrapper, deadline, cancel_rx)
+            .await;
 
         match auth_result {
             Ok(()) => Ok(self.response(
@@ -766,6 +789,7 @@ impl AuthSession {
         &mut self,
         request_wrapper: &WrapperMessage,
         deadline: tokio::time::Instant,
+        mut cancel_rx: oneshot::Receiver<()>,
     ) -> Result<(), AuthHandlerError> {
         let temporal_id = generate_current_ble_temporal_identifier_with_alg(
             self.state
@@ -777,15 +801,20 @@ impl AuthSession {
 
         tracing::info!("Starting parallel discovery over UDP and BLE");
 
-        // Initialize transports bounded by the overall attempt deadline.
-        let (udp_transport, ble_transport) =
-            tokio::time::timeout_at(deadline, self.initialize_transports(temporal_id))
-                .await
-                .map_err(|_| AuthHandlerError::Timeout)??;
-
-        // Setup cancellation mechanism
-        let (cancel_tx, cancel_rx) = oneshot::channel();
-        self.register_cancel_handler(cancel_tx).await;
+        // Initialize transports bounded by the overall attempt deadline and cancel signal.
+        let (udp_transport, ble_transport) = tokio::select! {
+            biased;
+            _ = &mut cancel_rx => {
+                tracing::info!(
+                    "Authentication cancelled during transport initialization (user={})",
+                    log_safe_username(&self.username)
+                );
+                return Err(AuthHandlerError::Denied);
+            }
+            res = tokio::time::timeout_at(deadline, self.initialize_transports(temporal_id)) => {
+                res.map_err(|_| AuthHandlerError::Timeout)??
+            }
+        };
 
         self.race_transports(
             &ble_transport,
@@ -890,7 +919,6 @@ impl AuthSession {
             .collect()
     }
 
-    #[cfg(feature = "ble")]
     async fn register_cancel_handler(&mut self, cancel_tx: oneshot::Sender<()>) {
         if let (Some(reg), Some(id)) = (self.cancel_registry.as_ref(), self.request_id.as_ref()) {
             reg.lock().await.insert(id.clone(), cancel_tx);
@@ -1258,6 +1286,7 @@ impl AuthSession {
         &mut self,
         request_wrapper: &WrapperMessage,
         deadline: tokio::time::Instant,
+        mut cancel_rx: oneshot::Receiver<()>,
     ) -> Result<(), AuthHandlerError> {
         let toml_config = shared::config::TapAuthConfig::load();
         let transport = UdpTransport::from_dispatcher(
@@ -1267,19 +1296,36 @@ impl AuthSession {
         );
         let transport_arc = Arc::new(transport);
         let run = Arc::new(self.run_params());
-        let result = match tokio::time::timeout_at(
-            deadline,
-            Self::authenticate_with_transport(transport_arc.clone(), request_wrapper, run),
-        )
-        .await
-        {
-            Ok(inner) => inner,
-            Err(_) => {
-                if let Ok(cancel_packet) = self.create_cancel_packet() {
-                    let _ = transport_arc.send_cancel(&cancel_packet).await;
+        let result = tokio::select! {
+            biased;
+            _ = &mut cancel_rx => {
+                let rid = self.request_id.as_deref().unwrap_or("-");
+                tracing::info!(
+                    "Authentication cancelled (user={}, id={})",
+                    log_safe_username(&self.username),
+                    rid
+                );
+                if self.transports.network {
+                    if let Ok(cancel_packet) = self.create_cancel_packet() {
+                        let _ = transport_arc.send_cancel(&cancel_packet).await;
+                    }
                 }
                 let _ = transport_arc.finalize().await;
-                Err(AuthHandlerError::Timeout)
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                Err(AuthHandlerError::Denied)
+            }
+            res = tokio::time::timeout_at(
+                deadline,
+                Self::authenticate_with_transport(transport_arc.clone(), request_wrapper, run),
+            ) => match res {
+                Ok(inner) => inner,
+                Err(_) => {
+                    if let Ok(cancel_packet) = self.create_cancel_packet() {
+                        let _ = transport_arc.send_cancel(&cancel_packet).await;
+                    }
+                    let _ = transport_arc.finalize().await;
+                    Err(AuthHandlerError::Timeout)
+                }
             }
         };
         if result.is_ok() {
@@ -1601,35 +1647,75 @@ impl AuthSession {
             return;
         }
 
-        let conf_packet = match create_encrypted_packet_with_csk_nonce(
-            &run.csk,
-            run.csk_meta.symmetric_algorithm,
-            run.csk_meta.hash_algorithm,
-            &conf_wrapper,
-        ) {
-            Ok(p) => p,
-            Err(e) => {
-                tracing::error!("Failed to encrypt confirmation: {}", e);
-                let _ = transport.finalize().await;
-                return;
-            }
-        };
-
+        let csk = run.csk.clone();
         let csk_meta = run.csk_meta;
+        let challenge = run.challenge;
+        let allowed_servers = run.allowed_servers.clone();
         tokio::spawn(async move {
-            // Best-effort: up to 3 sends within ~500ms total. Bounded because
-            // this task now owns the transport: a BlueZ notification that never
-            // returns must not keep the advertisement and GATT application up.
-            let _ = tokio::time::timeout(CONFIRMATION_LIFETIME, async {
-                let _ = transport.send_confirmation(&conf_packet, &csk_meta).await;
+            let encrypt_confirmation = || {
+                create_encrypted_packet_with_csk_nonce(
+                    &csk,
+                    csk_meta.symmetric_algorithm,
+                    csk_meta.hash_algorithm,
+                    &conf_wrapper,
+                )
+            };
+            let deadline = tokio::time::Instant::now() + CONFIRMATION_LIFETIME;
+            // Best-effort: up to 3 initial sends within ~350ms, then wait within
+            // `CONFIRMATION_LIFETIME` for any retransmitted `AuthGrant`/`AuthDenial`
+            // (in case all 3 initial confirmations were lost) and resend up to
+            // `MAX_EXTRA_CONFIRMATION_RESENDS` times.
+            let _ = tokio::time::timeout_at(deadline, async {
+                if let Ok(pkt) = encrypt_confirmation() {
+                    let _ = transport.send_confirmation(&pkt, &csk_meta).await;
+                }
                 tokio::time::sleep(Duration::from_millis(150)).await;
-                let _ = transport.send_confirmation(&conf_packet, &csk_meta).await;
+                if let Ok(pkt) = encrypt_confirmation() {
+                    let _ = transport.send_confirmation(&pkt, &csk_meta).await;
+                }
                 tokio::time::sleep(Duration::from_millis(150)).await;
-                let _ = transport.send_confirmation(&conf_packet, &csk_meta).await;
+                if let Ok(pkt) = encrypt_confirmation() {
+                    let _ = transport.send_confirmation(&pkt, &csk_meta).await;
+                }
                 // The last `notify` only means BlueZ accepted the value, not that
                 // the controller transmitted it. Disconnecting now would drop it,
                 // so give the link the same pause `publish_cancel` takes.
                 tokio::time::sleep(NOTIFY_SETTLE).await;
+
+                for _ in 0..MAX_EXTRA_CONFIRMATION_RESENDS {
+                    let Some(remaining) =
+                        deadline.checked_duration_since(tokio::time::Instant::now())
+                    else {
+                        break;
+                    };
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    match transport.receive_response(remaining, &csk_meta).await {
+                        Ok(ReceiveResult::Response(response_packet, _)) => {
+                            let Ok(wrapper) = decrypt_encrypted_packet_with_csk_nonce(
+                                &csk,
+                                csk_meta.symmetric_algorithm,
+                                &response_packet,
+                            ) else {
+                                continue;
+                            };
+                            if !Self::response_signature_authorized(&allowed_servers, &wrapper) {
+                                continue;
+                            }
+                            if matches!(
+                                classify_server_response(&allowed_servers, &challenge, &wrapper),
+                                ServerResponseVerdict::Grant | ServerResponseVerdict::Denial
+                            ) {
+                                if let Ok(pkt) = encrypt_confirmation() {
+                                    let _ = transport.send_confirmation(&pkt, &csk_meta).await;
+                                }
+                                tokio::time::sleep(NOTIFY_SETTLE).await;
+                            }
+                        }
+                        Ok(ReceiveResult::Timeout) | Err(_) => break,
+                    }
+                }
             })
             .await;
             let _ = transport.finalize().await;
@@ -3197,5 +3283,117 @@ pub(crate) mod tests {
             sent[0], sent[1],
             "retransmitted packets must carry fresh nonces/ciphertexts"
         );
+    }
+
+    #[tokio::test]
+    async fn confirmation_task_resends_confirmation_on_retransmitted_grant() {
+        use std::collections::VecDeque;
+
+        let (phone_a, _phone_b, key_a, _key_b) = two_phones();
+        let challenge = [0x88u8; 32];
+        let csk = ClientSymmetricKey::generate().unwrap();
+        let csk_meta = CskMetadata::default();
+
+        let grant_wrapper = create_signed_auth_grant(challenge, &key_a).unwrap();
+        let retransmitted_grant = create_encrypted_packet_with_csk_nonce(
+            &csk,
+            csk_meta.symmetric_algorithm,
+            csk_meta.hash_algorithm,
+            &grant_wrapper,
+        )
+        .unwrap();
+
+        struct ResendRecordingTransport {
+            confirmations: AtomicUsize,
+            finalized: AtomicUsize,
+            incoming: Mutex<VecDeque<ReceiveResult>>,
+            done: Arc<tokio::sync::Notify>,
+        }
+        impl Transport for ResendRecordingTransport {
+            async fn send_request(
+                &self,
+                _packet: &EncryptedPacket,
+            ) -> Result<(), AuthHandlerError> {
+                Ok(())
+            }
+            async fn receive_response(
+                &self,
+                _timeout: Duration,
+                _csk_meta: &CskMetadata,
+            ) -> Result<ReceiveResult, AuthHandlerError> {
+                let next = self.incoming.lock().await.pop_front();
+                Ok(next.unwrap_or(ReceiveResult::Timeout))
+            }
+            async fn send_confirmation(
+                &self,
+                _packet: &EncryptedPacket,
+                _csk_meta: &CskMetadata,
+            ) -> Result<(), AuthHandlerError> {
+                self.confirmations.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+            async fn send_cancel(&self, _packet: &EncryptedPacket) -> Result<(), AuthHandlerError> {
+                Ok(())
+            }
+            async fn finalize(&self) -> Result<(), AuthHandlerError> {
+                self.finalized.fetch_add(1, Ordering::SeqCst);
+                self.done.notify_one();
+                Ok(())
+            }
+        }
+
+        let done = Arc::new(tokio::sync::Notify::new());
+        let transport = Arc::new(ResendRecordingTransport {
+            confirmations: AtomicUsize::new(0),
+            finalized: AtomicUsize::new(0),
+            incoming: Mutex::new(VecDeque::from(vec![ReceiveResult::Response(
+                retransmitted_grant,
+                "127.0.0.1:12345".parse().unwrap(),
+            )])),
+            done: done.clone(),
+        });
+        let run = AuthRunParams {
+            keypair: Ed25519KeyPair::generate().unwrap(),
+            csk,
+            csk_meta,
+            challenge,
+            username: "alice".to_string(),
+            allowed_servers: Arc::new(vec![phone_a]),
+        };
+
+        AuthSession::send_confirmation_background(transport.clone(), &run).await;
+        tokio::time::timeout(Duration::from_secs(2), done.notified())
+            .await
+            .expect("confirmation task must finish and finalize");
+
+        assert_eq!(
+            transport.confirmations.load(Ordering::SeqCst),
+            4,
+            "3 initial confirmations + 1 resend on retransmitted grant"
+        );
+        assert_eq!(transport.finalized.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn register_cancel_handler_triggers_across_all_builds() {
+        let (phone_a, _phone_b, _key_a, _key_b) = two_phones();
+        let mut paired = HashMap::new();
+        paired.insert("phone-a".to_string(), phone_a);
+        let state = Arc::new(test_state(paired.clone()).await);
+        let mut session = AuthSession::new(state, "bob".to_string(), caller(), true).unwrap();
+        session.authorize(&paired);
+        let cancel_registry: CancelRegistry = Arc::new(Mutex::new(HashMap::new()));
+        session.request_id = Some("req-cancel-test".to_string());
+        session.cancel_registry = Some(cancel_registry.clone());
+
+        let (cancel_tx, mut cancel_rx) = oneshot::channel();
+        session.register_cancel_handler(cancel_tx).await;
+        let tx = cancel_registry
+            .lock()
+            .await
+            .remove("req-cancel-test")
+            .expect("cancel_tx must be registered regardless of ble feature");
+        tx.send(()).unwrap();
+        assert!(cancel_rx.try_recv().is_ok());
     }
 }

@@ -37,8 +37,7 @@ enum AdminOpClass {
 fn classify_admin_request(payload: Option<&ipc::admin_request::Payload>) -> AdminOpClass {
     match payload {
         Some(
-            ipc::admin_request::Payload::StartPairing(_)
-            | ipc::admin_request::Payload::CompletePairing(_)
+            ipc::admin_request::Payload::CompletePairing(_)
             | ipc::admin_request::Payload::RemoveDevice(_)
             | ipc::admin_request::Payload::RotateCsk(_)
             | ipc::admin_request::Payload::SaveConfig(_)
@@ -46,6 +45,7 @@ fn classify_admin_request(payload: Option<&ipc::admin_request::Payload>) -> Admi
         ) => AdminOpClass::Mutating,
         Some(
             ipc::admin_request::Payload::GetServers(_)
+            | ipc::admin_request::Payload::StartPairing(_)
             | ipc::admin_request::Payload::WaitForPairing(_)
             | ipc::admin_request::Payload::CancelPairing(_)
             | ipc::admin_request::Payload::GetConfig(_)
@@ -139,7 +139,15 @@ async fn execute_authorized_admin_request(
     };
 
     let daemon = daemon_lock.read().await.clone();
-    let response = dispatch(request, &daemon, pairing_state, username).await;
+    let response = dispatch(
+        request,
+        &daemon,
+        daemon_lock,
+        pairing_state,
+        mutation_lock,
+        username,
+    )
+    .await;
 
     settle(class, response, || async {
         let (new_daemon, reload_errors) = daemon.reload();
@@ -164,7 +172,9 @@ async fn execute_authorized_admin_request(
 async fn dispatch(
     request: ipc::AdminRequest,
     daemon: &Arc<DaemonState>,
+    daemon_lock: &RwLock<Arc<DaemonState>>,
     pairing_state: &Arc<Mutex<Option<PairingState>>>,
+    mutation_lock: &Mutex<()>,
     username: &str,
 ) -> ipc::AdminResponse {
     match request.payload {
@@ -176,7 +186,14 @@ async fn dispatch(
             // does, so a change made in the GUI takes effect on the next attempt
             // without a daemon restart.
             let transports = EnabledTransports::from_config();
-            handle_start_pairing(daemon, pairing_state, transports).await
+            handle_start_pairing(
+                daemon,
+                daemon_lock,
+                pairing_state,
+                mutation_lock,
+                transports,
+            )
+            .await
         }
         Some(ipc::admin_request::Payload::WaitForPairing(req)) => {
             handle_wait_for_pairing(pairing_state, req).await
@@ -280,11 +297,23 @@ mod tests {
                 std::collections::HashSet::new(),
             )),
         });
+        let daemon_lock = RwLock::new(daemon.clone());
+        let mutation_lock = Mutex::new(());
         let pairing_state: Arc<Mutex<Option<PairingState>>> = Arc::new(Mutex::new(None));
+
+        assert_eq!(
+            classify_admin_request(Some(&ipc::admin_request::Payload::StartPairing(
+                ipc::StartPairingRequest {}
+            ))),
+            AdminOpClass::Read,
+            "StartPairing must not hold mutation_lock across socket/firewall/BLE setup"
+        );
 
         let refusal = handle_start_pairing(
             &daemon,
+            &daemon_lock,
             &pairing_state,
+            &mutation_lock,
             EnabledTransports::new(false, false),
         )
         .await;
@@ -334,6 +363,8 @@ mod tests {
                 std::collections::HashSet::new(),
             )),
         });
+        let daemon_lock = RwLock::new(daemon.clone());
+        let mutation_lock = Mutex::new(());
         let pairing_state: Arc<Mutex<Option<PairingState>>> = Arc::new(Mutex::new(None));
         let reloads = std::sync::atomic::AtomicUsize::new(0);
         let count_one_reload = || async {
@@ -348,7 +379,15 @@ mod tests {
             )),
         };
         let read_class = classify_admin_request(read_req.payload.as_ref());
-        let read = dispatch(read_req, &daemon, &pairing_state, "luca").await;
+        let read = dispatch(
+            read_req,
+            &daemon,
+            &daemon_lock,
+            &pairing_state,
+            &mutation_lock,
+            "luca",
+        )
+        .await;
         let read_reply = settle(read_class, read, count_one_reload).await;
         assert_eq!(read_reply.status, ipc::AdminStatus::AdminSuccess as i32);
         assert!(
@@ -373,7 +412,15 @@ mod tests {
             )),
         };
         let mut_class = classify_admin_request(mut_req.payload.as_ref());
-        let mutated = dispatch(mut_req, &daemon, &pairing_state, "luca").await;
+        let mutated = dispatch(
+            mut_req,
+            &daemon,
+            &daemon_lock,
+            &pairing_state,
+            &mutation_lock,
+            "luca",
+        )
+        .await;
         let mutated_reply = settle(mut_class, mutated, count_one_reload).await;
         assert_eq!(
             mutated_reply.status,
