@@ -267,6 +267,7 @@ pub struct DaemonState {
     pub udp_socket: Arc<tokio::net::UdpSocket>,
     pub udp_dispatcher: Arc<crate::transport::UdpDispatcher>,
     pub init_error: Option<String>, // Stores TPM or other initialization errors
+    pub warned_incompatible_servers: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
 }
 
 impl DaemonState {
@@ -344,6 +345,9 @@ impl DaemonState {
             udp_socket,
             udp_dispatcher,
             init_error,
+            warned_incompatible_servers: Arc::new(std::sync::Mutex::new(
+                std::collections::HashSet::new(),
+            )),
         })
     }
 
@@ -426,6 +430,7 @@ impl DaemonState {
             udp_socket: self.udp_socket.clone(),
             udp_dispatcher: self.udp_dispatcher.clone(),
             init_error,
+            warned_incompatible_servers: self.warned_incompatible_servers.clone(),
         })
     }
 }
@@ -505,7 +510,32 @@ impl AuthSession {
         &mut self,
         paired_servers: &HashMap<String, PairedServer>,
     ) -> Arc<Vec<PairedServer>> {
-        let allowed_servers = Arc::new(servers_authorized_for(paired_servers, &self.username));
+        let candidates = servers_authorized_for(paired_servers, &self.username);
+        let compatible: Vec<PairedServer> = candidates
+            .into_iter()
+            .filter(|server| {
+                if server.protocol_version == shared::protocol::messages::PROTOCOL_VERSION_V2 {
+                    return true;
+                }
+                let should_warn = self
+                    .state
+                    .warned_incompatible_servers
+                    .lock()
+                    .map(|mut warned| warned.insert(server.public_key.clone()))
+                    .unwrap_or(false);
+                if should_warn {
+                    tracing::warn!(
+                        "Paired server '{}' ({}) uses protocol v{}, which is incompatible with v{}; please re-pair this device.",
+                        server.name,
+                        server.public_key,
+                        server.protocol_version,
+                        shared::protocol::messages::PROTOCOL_VERSION_V2
+                    );
+                }
+                false
+            })
+            .collect();
+        let allowed_servers = Arc::new(compatible);
         self.allowed_servers = allowed_servers.clone();
         allowed_servers
     }
@@ -1581,6 +1611,7 @@ pub(crate) mod tests {
             allowed_users: allowed_users.iter().map(|user| user.to_string()).collect(),
             paired_at: chrono::Utc::now(),
             signature_algorithm: SignatureAlgorithm::Ed25519,
+            protocol_version: shared::protocol::messages::PROTOCOL_VERSION_V2,
         }
     }
 
@@ -1900,6 +1931,9 @@ pub(crate) mod tests {
             udp_socket,
             udp_dispatcher,
             init_error: None,
+            warned_incompatible_servers: Arc::new(std::sync::Mutex::new(
+                std::collections::HashSet::new(),
+            )),
         });
 
         let session = AuthSession {
@@ -1950,7 +1984,44 @@ pub(crate) mod tests {
             udp_socket,
             udp_dispatcher,
             init_error: None,
+            warned_incompatible_servers: Arc::new(std::sync::Mutex::new(
+                std::collections::HashSet::new(),
+            )),
         }
+    }
+
+    #[tokio::test]
+    async fn legacy_protocol_v1_server_is_refused_and_warned_once_per_pairing() {
+        let kp = Ed25519KeyPair::generate().unwrap();
+        let mut legacy = paired_server("legacy-phone", &kp, &["bob"]);
+        legacy.protocol_version = 1;
+        let legacy_pk = legacy.public_key.clone();
+
+        let mut paired = HashMap::new();
+        paired.insert(legacy_pk.clone(), legacy);
+        let state = Arc::new(test_state(paired).await);
+
+        let mut session1 =
+            AuthSession::new(state.clone(), "bob".to_string(), caller(), true).unwrap();
+        let first_allowed = session1.authorize(&state.paired_servers);
+        assert!(
+            first_allowed.is_empty(),
+            "legacy v1 pairing must be refused for v2 auth"
+        );
+        assert!(
+            state
+                .warned_incompatible_servers
+                .lock()
+                .unwrap()
+                .contains(&legacy_pk),
+            "first check must record the incompatible server key so it warns once"
+        );
+
+        let mut session2 =
+            AuthSession::new(state.clone(), "bob".to_string(), caller(), true).unwrap();
+        let second_allowed = session2.authorize(&state.paired_servers);
+        assert!(second_allowed.is_empty());
+        assert_eq!(state.warned_incompatible_servers.lock().unwrap().len(), 1);
     }
 
     fn caller() -> CallerContext {

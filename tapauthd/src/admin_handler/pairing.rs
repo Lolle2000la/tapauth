@@ -452,6 +452,7 @@ fn persist_pairing(
         allowed_users: vec![username.to_string()],
         paired_at: chrono::Utc::now(),
         signature_algorithm: completed.negotiated.signature_algorithm,
+        protocol_version: shared::protocol::messages::PROTOCOL_VERSION_V2,
     };
 
     match daemon

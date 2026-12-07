@@ -26,6 +26,7 @@ fn convert_to_paired_server(info: &PairedServerInfo) -> (String, PairedServer) {
         // it is also the serde default for records written before the field
         // existed.
         signature_algorithm: SignatureAlgorithm::Ed25519,
+        protocol_version: info.protocol_version,
     };
     (info.public_key.clone(), server)
 }

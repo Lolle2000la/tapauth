@@ -61,6 +61,7 @@ message PairedServerInfo {
   string public_key = 2;
   repeated string allowed_users = 3;
   string paired_at = 4;
+  uint32 protocol_version = 5;
 }
 
 message AdminRequest {
@@ -99,6 +100,7 @@ message GetDaemonStatusRequest {}
 message GetDaemonStatusResponse {
   bool tpm_enabled = 1;
   string tpm_error = 2;
+  uint32 protocol_version = 3;
 }
 
 // Transport toggles for the client. `optional` (explicit presence) is used in

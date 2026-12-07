@@ -109,6 +109,7 @@ pub(super) fn daemon_status_success(tpm_enabled: bool, tpm_error: String) -> ipc
             ipc::GetDaemonStatusResponse {
                 tpm_enabled,
                 tpm_error,
+                protocol_version: shared::protocol::messages::PROTOCOL_VERSION_V2,
             },
         )),
     }

@@ -27,6 +27,7 @@ pub(super) async fn handle_get_servers(
                     public_key: pk,
                     allowed_users: s.allowed_users,
                     paired_at: s.paired_at.to_rfc3339(),
+                    protocol_version: s.protocol_version,
                 })
                 .collect();
             get_servers_success(infos)

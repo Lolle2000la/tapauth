@@ -265,6 +265,9 @@ mod tests {
             udp_socket,
             udp_dispatcher,
             init_error: None,
+            warned_incompatible_servers: Arc::new(std::sync::Mutex::new(
+                std::collections::HashSet::new(),
+            )),
         });
         let pairing_state: Arc<Mutex<Option<PairingState>>> = Arc::new(Mutex::new(None));
 
@@ -316,6 +319,9 @@ mod tests {
             udp_socket,
             udp_dispatcher,
             init_error: None,
+            warned_incompatible_servers: Arc::new(std::sync::Mutex::new(
+                std::collections::HashSet::new(),
+            )),
         });
         let pairing_state: Arc<Mutex<Option<PairingState>>> = Arc::new(Mutex::new(None));
         let reloads = std::sync::atomic::AtomicUsize::new(0);
@@ -513,6 +519,9 @@ mod tests {
             udp_socket,
             udp_dispatcher,
             init_error: None,
+            warned_incompatible_servers: Arc::new(std::sync::Mutex::new(
+                std::collections::HashSet::new(),
+            )),
         });
         let daemon_lock = Arc::new(RwLock::new(daemon));
         let pairing_state: Arc<Mutex<Option<PairingState>>> = Arc::new(Mutex::new(None));
@@ -598,6 +607,9 @@ mod tests {
             udp_socket,
             udp_dispatcher,
             init_error: None,
+            warned_incompatible_servers: Arc::new(std::sync::Mutex::new(
+                std::collections::HashSet::new(),
+            )),
         });
         let daemon_lock = Arc::new(RwLock::new(daemon));
         let pairing_state: Arc<Mutex<Option<PairingState>>> = Arc::new(Mutex::new(None));
@@ -627,6 +639,7 @@ mod tests {
                 allowed_users: vec!["alice".to_string()],
                 paired_at: chrono::Utc::now(),
                 signature_algorithm: shared::protocol::pb::SignatureAlgorithm::Ed25519,
+                protocol_version: shared::protocol::messages::PROTOCOL_VERSION_V2,
             };
             mgr2.add_paired_server(server.public_key.clone(), server)
                 .unwrap();

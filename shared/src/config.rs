@@ -120,10 +120,18 @@ pub struct PairedServer {
     /// for a v1 pairing, which stored no algorithm).
     #[serde(default = "default_signature_algorithm")]
     pub signature_algorithm: SignatureAlgorithm,
+    /// Protocol version used when this pairing was established (`1` for legacy
+    /// records created before this field existed, `PROTOCOL_VERSION_V2` for v2).
+    #[serde(default = "default_legacy_protocol_version")]
+    pub protocol_version: u32,
 }
 
 fn default_signature_algorithm() -> SignatureAlgorithm {
     SignatureAlgorithm::Ed25519
+}
+
+fn default_legacy_protocol_version() -> u32 {
+    1
 }
 
 impl PairedServer {
@@ -655,6 +663,7 @@ mod tests {
             allowed_users: vec!["alice".to_string(), "bob".to_string()],
             paired_at: chrono::Utc::now(),
             signature_algorithm: SignatureAlgorithm::Ed25519,
+            protocol_version: crate::protocol::messages::PROTOCOL_VERSION_V2,
         };
 
         // Allowed users should pass
@@ -675,6 +684,7 @@ mod tests {
             allowed_users: vec![],
             paired_at: chrono::Utc::now(),
             signature_algorithm: SignatureAlgorithm::Ed25519,
+            protocol_version: crate::protocol::messages::PROTOCOL_VERSION_V2,
         };
 
         // No user should be allowed when list is empty
@@ -714,6 +724,7 @@ mod tests {
             allowed_users: vec!["alice".to_string()],
             paired_at: chrono::Utc::now(),
             signature_algorithm: SignatureAlgorithm::Ed25519,
+            protocol_version: crate::protocol::messages::PROTOCOL_VERSION_V2,
         };
 
         let json = serde_json::to_string(&server).unwrap();
@@ -872,7 +883,20 @@ mod tests {
             allowed_users: vec!["alice".to_string()],
             paired_at: chrono::Utc::now(),
             signature_algorithm: SignatureAlgorithm::Ed25519,
+            protocol_version: crate::protocol::messages::PROTOCOL_VERSION_V2,
         }
+    }
+
+    #[test]
+    fn legacy_paired_server_without_protocol_version_defaults_to_v1() {
+        let legacy_json = r#"{
+            "name": "LegacyPhone",
+            "public_key": "deadbeef",
+            "allowed_users": ["alice"],
+            "paired_at": "2025-01-01T00:00:00Z"
+        }"#;
+        let server: PairedServer = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(server.protocol_version, 1);
     }
 
     /// A `ClientConfigManager` rooted at a scratch state directory.

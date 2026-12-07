@@ -468,6 +468,9 @@ mod tests {
             udp_socket,
             udp_dispatcher,
             init_error: None,
+            warned_incompatible_servers: Arc::new(std::sync::Mutex::new(
+                std::collections::HashSet::new(),
+            )),
         });
         let state = Arc::new(ServerState {
             daemon: RwLock::new(daemon.clone()),
