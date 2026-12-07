@@ -69,7 +69,7 @@ pub(super) struct LiveClientPairing {
     /// `Ed_S`, captured from the accepted `PairingInit` (and bound into `H`); the
     /// key the phone's completion proof is verified under.
     server_ed25519_public_key: Option<[u8; 32]>,
-    transcript_hash: Option<[u8; 32]>,
+    transcript_hash: Option<Zeroizing<[u8; 32]>>,
     keys: Option<PairingSessionKeys>,
     /// The active CSK's algorithms, which negotiation must reproduce.
     pinned: Option<PinnedAlgorithms>,
@@ -311,7 +311,7 @@ impl ClientPairingState {
         let live = self.live_mut()?;
         live.accepted_init = Some(encoded_init);
         live.server_ed25519_public_key = Some(server_ed25519_public_key);
-        live.transcript_hash = Some(transcript_hash);
+        live.transcript_hash = Some(Zeroizing::new(transcript_hash));
         live.keys = Some(keys);
         // `x_C` and `pairing_psk` have served their only purpose. Take both now so
         // they are zeroized and can never be reused.
@@ -436,7 +436,7 @@ impl ClientPairingState {
     /// The handshake transcript hash `H`, once `PairingInit` has been handled.
     pub fn transcript_hash(&self) -> Option<&[u8; 32]> {
         let live = self.live().ok()?;
-        live.transcript_hash.as_ref()
+        live.transcript_hash.as_deref()
     }
 
     /// The SAS to display (`"123-456"`), once `PairingInit` has been handled.
@@ -567,7 +567,7 @@ impl ClientPairingState {
         verify_abort_tag(
             abort,
             live.keys.as_ref().map(|keys| &*keys.k_s2c),
-            live.transcript_hash.as_ref(),
+            live.transcript_hash.as_deref(),
         )
     }
 }

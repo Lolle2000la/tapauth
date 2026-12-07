@@ -60,7 +60,7 @@ mod ops;
 
 use std::sync::{Arc, Mutex};
 
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 use crate::crypto::Ed25519KeyPair;
 use crate::protocol::pairing::{ServerPairingSession, PAIRING_SESSION_ID_LEN};
@@ -301,6 +301,7 @@ pub fn decrypt_encrypted_packet(
     csk: Vec<u8>,
     expected_symmetric_algorithm: i32,
 ) -> Result<Vec<u8>, TapauthError> {
+    let csk = Zeroizing::new(csk);
     let csk = read_csk(&csk)?;
     ops::decrypt_packet_bytes(&encrypted_packet_bytes, &csk, expected_symmetric_algorithm)
 }
@@ -510,6 +511,8 @@ pub fn create_grant_wrapper_message(
     symmetric_algorithm: i32,
     hash_algorithm: i32,
 ) -> Result<Vec<u8>, TapauthError> {
+    let server_priv_key = Zeroizing::new(server_priv_key);
+    let csk = Zeroizing::new(csk);
     let challenge = fixed::<CHALLENGE_LEN>(&challenge, "challenge")?;
     let keypair = read_ed25519_keypair(&server_priv_key, "serverPrivKey")?;
     let csk = read_csk(&csk)?;
@@ -542,6 +545,8 @@ pub fn create_denial_wrapper_message(
     symmetric_algorithm: i32,
     hash_algorithm: i32,
 ) -> Result<Vec<u8>, TapauthError> {
+    let server_priv_key = Zeroizing::new(server_priv_key);
+    let csk = Zeroizing::new(csk);
     let challenge = fixed::<CHALLENGE_LEN>(&challenge, "challenge")?;
     let keypair = read_ed25519_keypair(&server_priv_key, "serverPrivKey")?;
     let csk = read_csk(&csk)?;
@@ -577,6 +582,7 @@ pub fn generate_temporal_identifier(
     window: i64,
     hash_algorithm: i32,
 ) -> Result<Vec<u8>, TapauthError> {
+    let csk = Zeroizing::new(csk);
     let csk = read_csk(&csk)?;
     Ok(ops::temporal_identifier(&csk, window, hash_algorithm)?.to_vec())
 }
@@ -597,6 +603,7 @@ pub fn generate_ble_temporal_identifier(
     window: i64,
     hash_algorithm: i32,
 ) -> Result<Vec<u8>, TapauthError> {
+    let csk = Zeroizing::new(csk);
     let csk = read_csk(&csk)?;
     Ok(ops::ble_temporal_identifier(&csk, window, hash_algorithm)?.to_vec())
 }
@@ -631,6 +638,7 @@ pub fn verify_temporal_identifier(
     csk: Vec<u8>,
     hash_algorithm: i32,
 ) -> Result<bool, TapauthError> {
+    let csk = Zeroizing::new(csk);
     let csk = read_csk(&csk)?;
     ops::verify_temporal_identifier(&temporal_identifier, &csk, hash_algorithm)
 }
@@ -751,6 +759,7 @@ impl PairingSession {
         server_device_name: String,
     ) -> Result<Arc<Self>, TapauthError> {
         let pairing_psk = Zeroizing::new(pairing_psk);
+        let server_ed25519_priv_key = Zeroizing::new(server_ed25519_priv_key);
         let session_id = fixed::<PAIRING_SESSION_ID_LEN>(&session_id, "sessionId")?;
         let psk_arr = Zeroizing::new(fixed::<32>(&pairing_psk, "pairingPsk")?);
         let identity = read_ed25519_keypair(&server_ed25519_priv_key, "serverEd25519PrivKey")?;
@@ -848,12 +857,12 @@ impl PairingSession {
     ///   encryption fails
     /// - [`TapauthError::State`]: the session already concluded, the confirmation was
     ///   already sent, the packet cannot be encoded, or the session lock is poisoned
-    pub fn create_confirm_server(&self, mut csk: Vec<u8>) -> Result<Vec<u8>, TapauthError> {
-        let key = read_csk(&csk);
-        // The caller's `Vec` is the raw CSK; clear it once the zeroizing copy exists,
-        // so the Rust side keeps no un-zeroized copy of it.
-        csk.zeroize();
-        let key = key?;
+    pub fn create_confirm_server(&self, csk: Vec<u8>) -> Result<Vec<u8>, TapauthError> {
+        let csk = Zeroizing::new(csk);
+        // Rust-side copies of secret FFI inputs are wrapped in `Zeroizing` on entry
+        // (JVM/UniFFI transport `ByteArray` buffers remain managed by the JVM/FFI
+        // deserializer).
+        let key = read_csk(&csk)?;
         self.with(|session| ops::pairing_create_confirm_server(session, &key))
     }
 

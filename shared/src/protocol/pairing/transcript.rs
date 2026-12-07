@@ -36,14 +36,14 @@ pub(super) fn complete_signature_message(
 /// The three session values both state machines hand out together.
 pub(super) fn session_material<'a>(
     keys: &'a Option<PairingSessionKeys>,
-    transcript_hash: &'a Option<[u8; 32]>,
+    transcript_hash: &'a Option<zeroize::Zeroizing<[u8; 32]>>,
     negotiated: &'a Option<NegotiatedAlgorithms>,
 ) -> Result<(&'a PairingSessionKeys, &'a [u8; 32], NegotiatedAlgorithms), ProtocolError> {
     let keys = keys
         .as_ref()
         .ok_or(ProtocolError::MissingField("pairing_session_keys"))?;
     let transcript_hash = transcript_hash
-        .as_ref()
+        .as_deref()
         .ok_or(ProtocolError::MissingField("transcript_hash"))?;
     let negotiated = negotiated
         .as_ref()

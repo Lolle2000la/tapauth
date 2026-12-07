@@ -64,7 +64,7 @@ pub(super) struct LiveServerPairing {
     #[cfg(test)]
     advertised_unknown: Vec<i32>,
     init: Option<PairingInit>,
-    transcript_hash: Option<[u8; 32]>,
+    transcript_hash: Option<Zeroizing<[u8; 32]>>,
     keys: Option<PairingSessionKeys>,
     /// Set by [`ServerPairingSession::create_confirm_server`]: the completion proof
     /// went out, so the handshake has moved past every earlier step while the keys
@@ -349,7 +349,7 @@ impl ServerPairingSession {
             live.x25519_keypair = None;
             live.pairing_psk = None;
 
-            live.transcript_hash = Some(transcript_hash);
+            live.transcript_hash = Some(Zeroizing::new(transcript_hash));
             live.keys = Some(keys);
             negotiated
         };
@@ -366,7 +366,7 @@ impl ServerPairingSession {
     /// The handshake transcript hash `H`, once the response has been verified.
     pub fn transcript_hash(&self) -> Option<&[u8; 32]> {
         let live = self.live().ok()?;
-        live.transcript_hash.as_ref()
+        live.transcript_hash.as_deref()
     }
 
     /// The SAS to display (`"123-456"`), once the response has been verified.
@@ -633,7 +633,7 @@ impl ServerPairingSession {
         verify_abort_tag(
             abort,
             live.keys.as_ref().map(|keys| &*keys.k_c2s),
-            live.transcript_hash.as_ref(),
+            live.transcript_hash.as_deref(),
         )
     }
 }
