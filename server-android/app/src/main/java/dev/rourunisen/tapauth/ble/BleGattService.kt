@@ -401,7 +401,13 @@ class BleGattService : Service() {
                         // above drops it, from when on the registry remembers the handle alone.
                         gattConnections.markTornDown(gatt).closed = true
                         connectionDevices.remove(gatt)
-                        gatt.close()
+                        if (hasBluetoothConnectPermission()) {
+                            try {
+                                gatt.close()
+                            } catch (e: SecurityException) {
+                                Log.w(TAG, "SecurityException closing GATT: ${e.message}")
+                            }
+                        }
                     }
                 }
             }
@@ -570,7 +576,22 @@ class BleGattService : Service() {
 
         bluetoothManager = getSystemService(BLUETOOTH_SERVICE) as BluetoothManager
         bluetoothAdapter = bluetoothManager?.adapter
-        bluetoothLeScanner = bluetoothAdapter?.bluetoothLeScanner
+
+        if (!hasBluetoothConnectPermission()) {
+            Log.e(TAG, "BLUETOOTH_CONNECT permission not granted - BLE scanning disabled")
+            dev.rourunisen.tapauth.service.ServiceStatusManager.setBleRunning({ this }, false)
+            updateNotification()
+            stopSelf()
+            return
+        }
+
+        bluetoothLeScanner =
+            try {
+                bluetoothAdapter?.bluetoothLeScanner
+            } catch (e: SecurityException) {
+                Log.e(TAG, "SecurityException reading BLE scanner: ${e.message}")
+                null
+            }
 
         Log.i(TAG, "Bluetooth adapter: $bluetoothAdapter")
         Log.i(TAG, "BLE scanner: $bluetoothLeScanner")
@@ -584,7 +605,13 @@ class BleGattService : Service() {
         }
 
         // Check if Bluetooth is actually enabled
-        val isEnabled = bluetoothAdapter?.isEnabled
+        val isEnabled =
+            try {
+                bluetoothAdapter?.isEnabled
+            } catch (e: SecurityException) {
+                Log.e(TAG, "SecurityException reading Bluetooth enabled state: ${e.message}")
+                null
+            }
         Log.i(TAG, "Bluetooth enabled: $isEnabled")
         if (isEnabled != true) {
             Log.e(TAG, "Bluetooth is disabled")
@@ -594,41 +621,45 @@ class BleGattService : Service() {
             return
         }
 
-        // Check for location permissions (required for BLE scanning on Android 10+)
-        val hasFineLocation =
-            ActivityCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) ==
-                PackageManager.PERMISSION_GRANTED
-
-        // Check for background location permission (required for background BLE scanning on Android
-        // 10+)
-        val hasBackgroundLocation =
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        // Location permissions are only required for BLE scanning below Android 12 (API 31);
+        // API 31+ uses BLUETOOTH_SCAN with neverForLocation.
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+            val hasFineLocation =
                 ActivityCompat.checkSelfPermission(
                     this,
-                    Manifest.permission.ACCESS_BACKGROUND_LOCATION,
+                    Manifest.permission.ACCESS_FINE_LOCATION,
                 ) == PackageManager.PERMISSION_GRANTED
-            } else {
-                true // Not required before Android 10
+
+            val hasBackgroundLocation =
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    ActivityCompat.checkSelfPermission(
+                        this,
+                        Manifest.permission.ACCESS_BACKGROUND_LOCATION,
+                    ) == PackageManager.PERMISSION_GRANTED
+                } else {
+                    true // Not required before Android 10
+                }
+
+            Log.i(TAG, "Fine location permission: $hasFineLocation")
+            Log.i(TAG, "Background location permission: $hasBackgroundLocation")
+
+            if (!hasFineLocation) {
+                Log.e(
+                    TAG,
+                    "ACCESS_FINE_LOCATION permission not granted - BLE scanning will fail",
+                )
+                dev.rourunisen.tapauth.service.ServiceStatusManager.setBleRunning({ this }, false)
+                updateNotification()
+                stopSelf()
+                return
             }
 
-        Log.i(TAG, "Fine location permission: $hasFineLocation")
-        Log.i(TAG, "Background location permission: $hasBackgroundLocation")
-
-        if (!hasFineLocation) {
-            Log.e(TAG, "ACCESS_FINE_LOCATION permission not granted - BLE scanning will fail")
-            dev.rourunisen.tapauth.service.ServiceStatusManager.setBleRunning({ this }, false)
-            updateNotification()
-            stopSelf()
-            return
-        }
-
-        if (!hasBackgroundLocation && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            Log.w(
-                TAG,
-                "WARNING: ACCESS_BACKGROUND_LOCATION not granted - BLE scanning may be killed in background!",
-            )
-            // Don't stop the service, but warn the user
-            // The service will work in foreground but may be killed when backgrounded
+            if (!hasBackgroundLocation && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                Log.w(
+                    TAG,
+                    "WARNING: ACCESS_BACKGROUND_LOCATION not granted - BLE scanning may be killed in background!",
+                )
+            }
         }
 
         // Update config now that we know the service is likely to run
@@ -671,13 +702,26 @@ class BleGattService : Service() {
         serviceScope.launch { temporalIdIndex.refresh() }
     }
 
+    private fun hasBluetoothConnectPermission(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return true
+        return ActivityCompat.checkSelfPermission(
+            this,
+            Manifest.permission.BLUETOOTH_CONNECT,
+        ) == PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun hasBluetoothScanPermission(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return true
+        return ActivityCompat.checkSelfPermission(
+            this,
+            Manifest.permission.BLUETOOTH_SCAN,
+        ) == PackageManager.PERMISSION_GRANTED
+    }
+
     private fun startScanning() {
         Log.i(TAG, "startScanning() called")
 
-        if (
-            ActivityCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_SCAN) !=
-                PackageManager.PERMISSION_GRANTED
-        ) {
+        if (!hasBluetoothScanPermission()) {
             Log.e(TAG, "BLUETOOTH_SCAN permission not granted")
             return
         }
@@ -723,21 +767,19 @@ class BleGattService : Service() {
     }
 
     private fun stopScanning() {
-        if (
-            ActivityCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_SCAN) ==
-                PackageManager.PERMISSION_GRANTED
-        ) {
-            scanPendingIntent?.let { bluetoothLeScanner?.stopScan(it) }
-            Log.i(TAG, "BLE scanning stopped")
+        if (hasBluetoothScanPermission()) {
+            try {
+                scanPendingIntent?.let { bluetoothLeScanner?.stopScan(it) }
+                Log.i(TAG, "BLE scanning stopped")
+            } catch (e: SecurityException) {
+                Log.w(TAG, "SecurityException stopping BLE scan: ${e.message}")
+            }
         }
         scanPendingIntent = null
     }
 
     private fun connectToClient(device: BluetoothDevice) {
-        if (
-            ActivityCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT) !=
-                PackageManager.PERMISSION_GRANTED
-        ) {
+        if (!hasBluetoothConnectPermission()) {
             Log.e(TAG, "BLUETOOTH_CONNECT permission not granted")
             return
         }
@@ -962,12 +1004,7 @@ class BleGattService : Service() {
      * client command characteristic (all of it previously done directly from the callbacks).
      */
     private suspend fun runConnectedSequence(gatt: BluetoothGatt) {
-        if (
-            ActivityCompat.checkSelfPermission(
-                this@BleGattService,
-                Manifest.permission.BLUETOOTH_CONNECT,
-            ) != PackageManager.PERMISSION_GRANTED
-        ) {
+        if (!hasBluetoothConnectPermission()) {
             Log.e(TAG, "BLUETOOTH_CONNECT permission not granted")
             return
         }
@@ -987,7 +1024,7 @@ class BleGattService : Service() {
         val service = gatt.getService(SERVICE_UUID)
         if (service == null) {
             Log.e(TAG, "TapAuth service not found")
-            gatt.disconnect()
+            disconnectGatt(gatt)
             return
         }
 
@@ -1006,7 +1043,7 @@ class BleGattService : Service() {
         val serverResponseChar = service.getCharacteristic(SERVER_RESPONSE_CHAR_UUID)
         if (clientCommandChar == null || serverResponseChar == null) {
             Log.e(TAG, "TapAuth characteristics not found")
-            gatt.disconnect()
+            disconnectGatt(gatt)
             return
         }
 
@@ -1031,7 +1068,18 @@ class BleGattService : Service() {
             Log.d(TAG, "Characteristic $characteristicUuid absent, skipping notifications")
             return
         }
-        if (!gatt.setCharacteristicNotification(characteristic, true)) {
+        if (!hasBluetoothConnectPermission()) {
+            Log.w(TAG, "BLUETOOTH_CONNECT permission not granted for setCharacteristicNotification")
+            return
+        }
+        val notificationsEnabled =
+            try {
+                gatt.setCharacteristicNotification(characteristic, true)
+            } catch (e: SecurityException) {
+                Log.w(TAG, "SecurityException enabling notifications: ${e.message}")
+                false
+            }
+        if (!notificationsEnabled) {
             Log.w(TAG, "Unable to enable notifications for $characteristicUuid")
             return
         }
@@ -1064,14 +1112,7 @@ class BleGattService : Service() {
                 } catch (e: Exception) {
                     Log.e(TAG, "Failed to parse BLE EncryptedPacket", e)
                     // Silently disconnect on parse error - don't send invalid response
-                    if (
-                        ActivityCompat.checkSelfPermission(
-                            this@BleGattService,
-                            Manifest.permission.BLUETOOTH_CONNECT,
-                        ) == PackageManager.PERMISSION_GRANTED
-                    ) {
-                        gatt.disconnect()
-                    }
+                    disconnectGatt(gatt)
                     return
                 }
 
@@ -1090,14 +1131,7 @@ class BleGattService : Service() {
             if (matchedDevice == null) {
                 Log.w(TAG, "No paired device matched the temporal ID")
                 // Silently disconnect - no valid response possible without CSK
-                if (
-                    ActivityCompat.checkSelfPermission(
-                        this@BleGattService,
-                        Manifest.permission.BLUETOOTH_CONNECT,
-                    ) == PackageManager.PERMISSION_GRANTED
-                ) {
-                    gatt.disconnect()
-                }
+                disconnectGatt(gatt)
                 return
             }
 
@@ -1114,14 +1148,7 @@ class BleGattService : Service() {
                 } catch (e: Exception) {
                     Log.e(TAG, "Failed to decrypt EncryptedPacket", e)
                     // Silently disconnect on decryption error
-                    if (
-                        ActivityCompat.checkSelfPermission(
-                            this@BleGattService,
-                            Manifest.permission.BLUETOOTH_CONNECT,
-                        ) == PackageManager.PERMISSION_GRANTED
-                    ) {
-                        gatt.disconnect()
-                    }
+                    disconnectGatt(gatt)
                     return
                 }
 
@@ -1134,7 +1161,7 @@ class BleGattService : Service() {
                     determineMessageType(wrapperMessageBytes) ?: "UNKNOWN"
                 } catch (e: Exception) {
                     Log.e(TAG, "Failed to determine BLE message type", e)
-                    gatt.disconnect()
+                    disconnectGatt(gatt)
                     return
                 }
 
@@ -1145,19 +1172,12 @@ class BleGattService : Service() {
                 "AUTH_CANCEL" -> handleAuthCancelBle(gatt, wrapperMessageBytes, matchedDevice)
                 else -> {
                     Log.w(TAG, "Unknown BLE message type: $messageType, disconnecting")
-                    gatt.disconnect()
+                    disconnectGatt(gatt)
                 }
             }
         } catch (e: Exception) {
             Log.e(TAG, "Error handling BLE message", e)
-            if (
-                ActivityCompat.checkSelfPermission(
-                    this@BleGattService,
-                    Manifest.permission.BLUETOOTH_CONNECT,
-                ) == PackageManager.PERMISSION_GRANTED
-            ) {
-                gatt.disconnect()
-            }
+            disconnectGatt(gatt)
         }
     }
 
@@ -1189,7 +1209,7 @@ class BleGattService : Service() {
                     return
                 } catch (e: Exception) {
                     Log.e(TAG, "Failed to parse AuthenticationCancel via BLE", e)
-                    gatt.disconnect()
+                    disconnectGatt(gatt)
                     return
                 }
 
@@ -1220,15 +1240,10 @@ class BleGattService : Service() {
             Log.d(TAG, "BLE: Cancelled auth request and dismissed notification")
 
             // Disconnect the BLE connection
-            if (
-                ActivityCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT) ==
-                    PackageManager.PERMISSION_GRANTED
-            ) {
-                gatt.disconnect()
-            }
+            disconnectGatt(gatt)
         } catch (e: Exception) {
             Log.e(TAG, "Error handling BLE AuthenticationCancel", e)
-            gatt.disconnect()
+            disconnectGatt(gatt)
         }
     }
 
@@ -1254,26 +1269,12 @@ class BleGattService : Service() {
                         "BLE auth request failed signature verification for device ${matchedDevice.deviceId}: ${e.rawMessage()}",
                     )
                     // Silently disconnect - an unverified request must not reach the user
-                    if (
-                        ActivityCompat.checkSelfPermission(
-                            this@BleGattService,
-                            Manifest.permission.BLUETOOTH_CONNECT,
-                        ) == PackageManager.PERMISSION_GRANTED
-                    ) {
-                        gatt.disconnect()
-                    }
+                    disconnectGatt(gatt)
                     return
                 } catch (e: Exception) {
                     Log.e(TAG, "Failed to parse BLE auth request from WrapperMessage", e)
                     // Silently disconnect on parse error
-                    if (
-                        ActivityCompat.checkSelfPermission(
-                            this@BleGattService,
-                            Manifest.permission.BLUETOOTH_CONNECT,
-                        ) == PackageManager.PERMISSION_GRANTED
-                    ) {
-                        gatt.disconnect()
-                    }
+                    disconnectGatt(gatt)
                     return
                 }
 
@@ -1303,14 +1304,7 @@ class BleGattService : Service() {
                     "  Allowed users: ${scrubLogValue(matchedDevice.allowedUsers.joinToString())}",
                 )
                 // Silently disconnect - this device shouldn't handle this user
-                if (
-                    ActivityCompat.checkSelfPermission(
-                        this@BleGattService,
-                        Manifest.permission.BLUETOOTH_CONNECT,
-                    ) == PackageManager.PERMISSION_GRANTED
-                ) {
-                    gatt.disconnect()
-                }
+                disconnectGatt(gatt)
                 return
             }
 
@@ -1416,14 +1410,7 @@ class BleGattService : Service() {
                 BleAuthRequestGate.Decision.Replay -> {
                     Log.w(TAG, "BLE replay attack detected, rejecting request")
                     // Silently disconnect - don't help attacker with denial message
-                    if (
-                        ActivityCompat.checkSelfPermission(
-                            this@BleGattService,
-                            Manifest.permission.BLUETOOTH_CONNECT,
-                        ) == PackageManager.PERMISSION_GRANTED
-                    ) {
-                        gatt.disconnect()
-                    }
+                    disconnectGatt(gatt)
                     return
                 }
                 BleAuthRequestGate.Decision.Process -> Unit
@@ -1669,10 +1656,7 @@ class BleGattService : Service() {
         device: dev.rourunisen.tapauth.data.PairedDevice,
         delivery: BleResponseHandoff.Delivery<BluetoothGatt>?,
     ) {
-        if (
-            ActivityCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT) !=
-                PackageManager.PERMISSION_GRANTED
-        ) {
+        if (!hasBluetoothConnectPermission()) {
             Log.e(TAG, "BLUETOOTH_CONNECT permission not granted")
             // Still disconnect even if permission is missing
             disconnectGatt(gatt)
@@ -1805,12 +1789,7 @@ class BleGattService : Service() {
                     delay(500) // 500ms interval per spec
                     attempt++
 
-                    if (
-                        ActivityCompat.checkSelfPermission(
-                            this@BleGattService,
-                            Manifest.permission.BLUETOOTH_CONNECT,
-                        ) != PackageManager.PERMISSION_GRANTED
-                    ) {
+                    if (!hasBluetoothConnectPermission()) {
                         break
                     }
 
@@ -2016,18 +1995,7 @@ class BleGattService : Service() {
 
         // Disconnect all active connections
         activeConnectionsByChallenge.values.forEach { gatt ->
-            try {
-                if (
-                    ActivityCompat.checkSelfPermission(
-                        this,
-                        Manifest.permission.BLUETOOTH_CONNECT,
-                    ) == PackageManager.PERMISSION_GRANTED
-                ) {
-                    gatt.disconnect()
-                }
-            } catch (e: Exception) {
-                Log.w(TAG, "Failed to disconnect GATT: ${e.message}")
-            }
+            disconnectGatt(gatt)
         }
         activeConnectionsByChallenge.clear()
         connectingOrConnectedDevices.clear()
@@ -2069,10 +2037,7 @@ class BleGattService : Service() {
      */
     private fun disconnectGatt(gatt: BluetoothGatt) {
         try {
-            if (
-                ActivityCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT) ==
-                    PackageManager.PERMISSION_GRANTED
-            ) {
+            if (hasBluetoothConnectPermission()) {
                 gatt.disconnect()
                 Log.d(TAG, "Disconnected GATT connection: ${gatt.device.address}")
             } else {

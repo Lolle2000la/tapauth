@@ -449,7 +449,7 @@ class BleGattServiceWiringTest {
         val replay = decisionArm("Replay")
         assertTrue(
             "the Replay arm must disconnect the replaying peer:\n$replay",
-            replay.contains("gatt.disconnect()"),
+            DISCONNECT_EFFECTS.any { it in replay },
         )
 
         // A challenge another transport owns has nothing left to do on this link.
@@ -706,6 +706,52 @@ class BleGattServiceWiringTest {
         throw AssertionError(
             "$SERVICE_SOURCE_PATH was not found above ${File("").absolutePath}; the `ble/` " +
                 "package cannot be scanned from this working directory",
+        )
+    }
+
+    @Test
+    fun bluetoothPermissionsAndAdapterEnabledAreApiGuarded() {
+        val rawConnectChecks =
+            Regex("""Manifest\.permission\.BLUETOOTH_CONNECT\b""").findAll(source).count()
+        val rawScanChecks =
+            Regex("""Manifest\.permission\.BLUETOOTH_SCAN\b""").findAll(source).count()
+
+        assertEquals(
+            "Manifest.permission.BLUETOOTH_CONNECT must only be checked inside hasBluetoothConnectPermission()",
+            1,
+            rawConnectChecks,
+        )
+        assertEquals(
+            "Manifest.permission.BLUETOOTH_SCAN must only be checked inside hasBluetoothScanPermission()",
+            1,
+            rawScanChecks,
+        )
+
+        val connectHelperStart = source.indexOf("private fun hasBluetoothConnectPermission()")
+        val scanHelperStart = source.indexOf("private fun hasBluetoothScanPermission()")
+        assertTrue("hasBluetoothConnectPermission() must exist", connectHelperStart >= 0)
+        assertTrue("hasBluetoothScanPermission() must exist", scanHelperStart >= 0)
+        assertTrue(
+            "hasBluetoothConnectPermission() must bypass check below API 31 (Build.VERSION_CODES.S)",
+            source
+                .substring(connectHelperStart, connectHelperStart + 350)
+                .contains("Build.VERSION_CODES.S"),
+        )
+        assertTrue(
+            "hasBluetoothScanPermission() must bypass check below API 31 (Build.VERSION_CODES.S)",
+            source
+                .substring(scanHelperStart, scanHelperStart + 350)
+                .contains("Build.VERSION_CODES.S"),
+        )
+
+        val isEnabledIdx = source.indexOf("bluetoothAdapter?.isEnabled")
+        assertTrue("onCreate() must check bluetoothAdapter?.isEnabled", isEnabledIdx >= 0)
+        val beforeIsEnabled = source.substring(0, isEnabledIdx)
+        val onCreateStart = beforeIsEnabled.lastIndexOf("override fun onCreate()")
+        assertTrue("onCreate() must exist above isEnabled", onCreateStart >= 0)
+        assertTrue(
+            "onCreate() must gate bluetoothAdapter?.isEnabled with hasBluetoothConnectPermission()",
+            beforeIsEnabled.substring(onCreateStart).contains("hasBluetoothConnectPermission()"),
         )
     }
 
