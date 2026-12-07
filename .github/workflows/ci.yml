@@ -49,6 +49,20 @@ jobs:
       - name: Check required checks match job names
         run: ./scripts/ci/check-required-checks.sh
 
+      - name: Run E2E harness dry-run selftests
+        run: |
+          for mode in summary race-prompts helper-order; do
+            TAPAUTH_E2E_SELFTEST="$mode" bash scripts/test-e2e.sh
+          done
+          set +e
+          TAPAUTH_E2E_SELFTEST=fail-after-record bash scripts/test-e2e.sh
+          rc=$?
+          set -e
+          if [ "$rc" -ne 1 ]; then
+            echo "fail-after-record exited $rc (expected 1)"
+            exit 1
+          fi
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:

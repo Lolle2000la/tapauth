@@ -12,7 +12,7 @@
 # check name that nothing reports, so the required check never leaves `Pending`
 # and every queued entry stalls until `check_response_timeout_minutes` expires.
 #
-# No third-party dependencies: bash arrays and grep -F. Runs in milliseconds.
+# Dependencies: Python 3 with PyYAML (`yaml.safe_load`) for workflow parsing.
 set -euo pipefail
 
 repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -64,6 +64,8 @@ for wf_path in workflow_paths:
     parsed.append((wf_path, data))
 
 errors = 0
+matched_jobs = []
+required_job_ids = set()
 for context in required_contexts:
     matches = []
     for wf_path, data in parsed:
@@ -80,7 +82,10 @@ for context in required_contexts:
         )
         continue
 
-    wf_path, data, job_id, job = matches[0]
+    matched_jobs.append((context, *matches[0]))
+    required_job_ids.add(matches[0][2])
+
+for context, wf_path, data, job_id, job in matched_jobs:
     on_cfg = data.get("on", data.get(True))
     if not isinstance(on_cfg, dict):
         errors = 1
@@ -101,8 +106,10 @@ for context in required_contexts:
                 )
 
     if "if" in job:
-        errors = 1
-        print(f"error: {wf_path} job '{job_id}' ('{context}') has job-level 'if:', which can skip required check.", file=sys.stderr)
+        job_if = str(job["if"]).strip()
+        if job_if not in ("always()", "${{ always() }}"):
+            errors = 1
+            print(f"error: {wf_path} job '{job_id}' ('{context}') has conditional job-level 'if: {job_if}', which can skip required check.", file=sys.stderr)
     if job.get("continue-on-error") is True:
         errors = 1
         print(f"error: {wf_path} job '{job_id}' ('{context}') sets 'continue-on-error: true'.", file=sys.stderr)
@@ -110,6 +117,45 @@ for context in required_contexts:
     if isinstance(strategy, dict) and "matrix" in strategy:
         errors = 1
         print(f"error: {wf_path} job '{job_id}' ('{context}') uses 'strategy.matrix', changing reported check names.", file=sys.stderr)
+
+    needs = job.get("needs")
+    if isinstance(needs, str):
+        needs_list = [needs]
+    elif isinstance(needs, list):
+        needs_list = [str(n) for n in needs]
+    else:
+        needs_list = []
+    for dep in needs_list:
+        if dep not in required_job_ids:
+            errors = 1
+            print(
+                f"error: {wf_path} required job '{job_id}' ('{context}') depends on non-required job '{dep}'.",
+                file=sys.stderr,
+            )
+
+    for step in job.get("steps") or []:
+        if not isinstance(step, dict):
+            continue
+        step_name = str(step.get("name") or "")
+        if step.get("continue-on-error") is True:
+            errors = 1
+            print(
+                f"error: {wf_path} required job '{job_id}' step '{step_name}' sets 'continue-on-error: true'.",
+                file=sys.stderr,
+            )
+        if "if" in step:
+            lower_name = step_name.lower()
+            is_allowed_conditional = (
+                "upload" in lower_name
+                or "clean up" in lower_name
+                or "snapshot" in lower_name
+            )
+            if not is_allowed_conditional:
+                errors = 1
+                print(
+                    f"error: {wf_path} required job '{job_id}' step '{step_name}' has unexpected 'if: {step['if']}'.",
+                    file=sys.stderr,
+                )
 
 sys.exit(errors)
 PY

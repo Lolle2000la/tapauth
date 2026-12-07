@@ -384,9 +384,25 @@ jobs:
   e2e:
     name: Real-Android E2E Tests (Ubuntu, Fedora, Arch)
     needs: [build-android, build-pkg-ubuntu, build-pkg-fedora, build-pkg-arch]
+    if: always()
     runs-on: ubuntu-26.04
 
     steps:
+      - name: Verify upstream build jobs succeeded
+        run: |
+          for pair in \
+            "build-android:${{ needs.build-android.result }}" \
+            "build-pkg-ubuntu:${{ needs.build-pkg-ubuntu.result }}" \
+            "build-pkg-fedora:${{ needs.build-pkg-fedora.result }}" \
+            "build-pkg-arch:${{ needs.build-pkg-arch.result }}"; do
+            job="${pair%%:*}"
+            res="${pair#*:}"
+            if [ "$res" != "success" ]; then
+              echo "::error::Upstream required job '$job' finished with '$res' (expected 'success'); refusing to skip E2E."
+              exit 1
+            fi
+          done
+
       - name: Checkout code
         uses: actions/checkout@v7
 
