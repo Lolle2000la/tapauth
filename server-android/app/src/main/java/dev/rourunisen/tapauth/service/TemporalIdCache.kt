@@ -5,6 +5,7 @@ import dev.rourunisen.tapauth.crypto.currentTimeWindow
 import dev.rourunisen.tapauth.crypto.generateTemporalIdentifier
 import dev.rourunisen.tapauth.data.DeviceRepository
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 
@@ -13,9 +14,11 @@ import kotlinx.coroutines.launch
  *
  * Per specification:
  * - Pre-calculate valid temporal_identifiers for all paired clients
- * - Cache both current and previous time window IDs
+ * - Cache exactly the current 60s window (`currentWindow`) and the immediately preceding 60s window
+ *   (`currentWindow - 1`), matching the desktop's 120s validity budget
  * - Check incoming packets against cache before attempting decryption
- * - Silently drop packets with invalid temporal IDs
+ * - Silently drop packets with invalid temporal IDs (including `currentWindow - 2` and
+ *   `currentWindow + 1`)
  *
  * The precomputed ID set is refreshed when the 60s window rolls over (checked lazily on the first
  * packet of a new window, so a Doze-frozen coroutine loop can never leave it stale) and immediately
@@ -25,10 +28,41 @@ import kotlinx.coroutines.launch
  * in Rust from `unix_seconds / 60`, and computing that split in two languages would let a rounding
  * difference between them silently invalidate every identifier in the cache.
  */
-class TemporalIdCache(
-    private val deviceRepository: DeviceRepository,
+class TemporalIdCache
+internal constructor(
     private val scope: CoroutineScope,
+    private val loadDevicesSync: () -> List<CachedDevice>,
+    private val loadDevicesSuspend: suspend () -> List<CachedDevice>,
+    private val currentWindow: () -> Long = { currentTimeWindow() },
+    private val deriveTemporalId: (ByteArray, Long, Int) -> ByteArray = { csk, window, alg ->
+        generateTemporalIdentifier(csk, window, alg)
+    },
+    private val registerDevicesChangedListener: (() -> Unit) -> Unit = {
+        DeviceRepository.addOnDevicesChangedListener(it)
+    },
+    private val unregisterDevicesChangedListener: (() -> Unit) -> Unit = {
+        DeviceRepository.removeOnDevicesChangedListener(it)
+    },
 ) {
+
+    constructor(
+        deviceRepository: DeviceRepository,
+        scope: CoroutineScope,
+    ) : this(
+        scope = scope,
+        loadDevicesSync = {
+            deviceRepository.getAllPairedDevicesSync().map {
+                CachedDevice(it.deviceId, it.csk, it.hashAlgorithm)
+            }
+        },
+        loadDevicesSuspend = {
+            deviceRepository.getAllPairedDevices().map {
+                CachedDevice(it.deviceId, it.csk, it.hashAlgorithm)
+            }
+        },
+    )
+
+    private val generation = AtomicLong(0)
 
     // Maps temporal_id (hex string) -> client device ID
     @Volatile private var validIds = ConcurrentHashMap<String, String>()
@@ -71,17 +105,20 @@ class TemporalIdCache(
 
     fun start() {
         stop()
-        DeviceRepository.addOnDevicesChangedListener(devicesChangedListener)
+        registerDevicesChangedListener(devicesChangedListener)
         scope.launch { refreshDeviceList() }
         Log.d(TAG, "Started temporal ID cache")
     }
 
     fun stop() {
-        DeviceRepository.removeOnDevicesChangedListener(devicesChangedListener)
-        validIds.clear()
-        cachedDevices = emptyList()
-        lastComputedWindow = -1
-        devicesLoaded = false
+        generation.incrementAndGet()
+        unregisterDevicesChangedListener(devicesChangedListener)
+        synchronized(this) {
+            validIds.clear()
+            cachedDevices = emptyList()
+            lastComputedWindow = -1
+            devicesLoaded = false
+        }
         Log.d(TAG, "Stopped temporal ID cache")
     }
 
@@ -112,34 +149,31 @@ class TemporalIdCache(
     }
 
     private fun ensureCacheIsCurrent() {
-        val currentWindow = currentTimeWindow()
+        val window = currentWindow()
 
-        if (currentWindow != lastComputedWindow || !devicesLoaded) {
+        if (window != lastComputedWindow || !devicesLoaded) {
             synchronized(this) {
-                if (currentWindow != lastComputedWindow || !devicesLoaded) {
-                    recomputeCache(currentWindow)
+                if (window != lastComputedWindow || !devicesLoaded) {
+                    recomputeCache(window)
                 }
             }
         }
     }
 
-    private fun recomputeCache(currentWindow: Long) {
+    private fun recomputeCache(window: Long) {
         var devices = cachedDevices
         if (!devicesLoaded) {
             // Lazy-path reload: the first packet can arrive before start()'s initial
             // refreshDeviceList() completes, so load the paired devices here as well. Only a
             // successful load (or a refreshDeviceList() call) sets devicesLoaded; a load failure
             // returns early without advancing lastComputedWindow so the next packet retries.
-            devices =
-                deviceRepository.getAllPairedDevicesSync().map {
-                    CachedDevice(it.deviceId, it.csk, it.hashAlgorithm)
-                }
+            devices = loadDevicesSync()
             cachedDevices = devices
             devicesLoaded = true
         }
 
-        validIds = computeValidIds(devices, currentWindow)
-        lastComputedWindow = currentWindow
+        validIds = computeValidIds(devices, window)
+        lastComputedWindow = window
         Log.d(
             TAG,
             "Recomputed cache on-demand: ${validIds.size} valid IDs for ${devices.size} devices",
@@ -147,15 +181,18 @@ class TemporalIdCache(
     }
 
     suspend fun refreshDeviceList() {
+        val gen = generation.incrementAndGet()
         try {
-            val pairedDevices = deviceRepository.getAllPairedDevices()
-            val mapped = pairedDevices.map { CachedDevice(it.deviceId, it.csk, it.hashAlgorithm) }
+            val mapped = loadDevicesSuspend()
             synchronized(this) {
+                if (gen != generation.get()) {
+                    return
+                }
                 cachedDevices = mapped
                 devicesLoaded = true
-                val currentWindow = currentTimeWindow()
-                validIds = computeValidIds(mapped, currentWindow)
-                lastComputedWindow = currentWindow
+                val window = currentWindow()
+                validIds = computeValidIds(mapped, window)
+                lastComputedWindow = window
             }
             Log.d(TAG, "Refreshed device list: ${mapped.size} paired devices")
         } catch (e: Exception) {
@@ -199,7 +236,7 @@ class TemporalIdCache(
      * expects — not a unix timestamp.
      */
     private fun temporalIdHex(device: CachedDevice, window: Long): String {
-        return generateTemporalIdentifier(device.csk, window, device.hashAlgorithm).toHex()
+        return deriveTemporalId(device.csk, window, device.hashAlgorithm).toHex()
     }
 
     private fun ByteArray.toHex(): String {
