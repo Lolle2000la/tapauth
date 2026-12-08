@@ -270,6 +270,31 @@ mod tests {
         assert!(failed.payload.is_none());
     }
 
+    #[tokio::test]
+    async fn completion_racing_worker_teardown_reports_published_failure_reason() {
+        let (phase_tx, mut phase_rx) = tokio::sync::watch::channel(
+            crate::pairing::SessionPhase::AwaitingSas("123-456".to_string()),
+        );
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            let _ = phase_tx.send(crate::pairing::SessionPhase::Failed(
+                "Pairing aborted by the phone (USER_REJECTED_SAS)".to_string(),
+            ));
+        });
+
+        let resp = pairing::resolve_ended_completion(
+            &mut phase_rx,
+            crate::pairing::PairingError::Ended("the pairing worker is gone".to_string()),
+        )
+        .await;
+        assert_eq!(resp.status, ipc::AdminStatus::AdminError as i32);
+        assert!(
+            resp.error_message.contains("USER_REJECTED_SAS"),
+            "expected published failure reason, got: {}",
+            resp.error_message
+        );
+    }
+
     /// `StartPairing` must be refused when no transport can work, before anything
     /// is keyed, bound or spawned.
     ///

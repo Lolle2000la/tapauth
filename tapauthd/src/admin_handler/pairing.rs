@@ -351,7 +351,7 @@ pub(super) async fn handle_complete_pairing(
     username: &str,
     req: ipc::CompletePairingRequest,
 ) -> ipc::AdminResponse {
-    let session = {
+    let (session, mut phase_rx) = {
         let guard = pairing_state.lock().await;
         let Some(current) = guard.as_ref() else {
             return err_resp(
@@ -383,10 +383,11 @@ pub(super) async fn handle_complete_pairing(
                 )
             }
         }
-        // Only a clone of the command channel is taken out of the lock, so the
-        // session stays steerable (a concurrent CancelPairing still reaches the
-        // worker) while this call waits for the phone.
-        current.command_sender()
+        // Only clones of the command channel and phase receiver are taken out
+        // of the lock, so the session stays steerable (a concurrent
+        // CancelPairing still reaches the worker) while this call waits for
+        // the phone.
+        (current.command_sender(), current.phase_receiver())
     };
 
     let csk = match daemon.config_manager.load_csk() {
@@ -427,6 +428,9 @@ pub(super) async fn handle_complete_pairing(
     .await
     {
         Ok(completed) => completed,
+        Err(e @ crate::pairing::PairingError::Ended(_)) => {
+            return resolve_ended_completion(&mut phase_rx, e).await;
+        }
         Err(e) => {
             return err_resp(
                 ipc::AdminStatus::AdminError,
@@ -436,6 +440,37 @@ pub(super) async fn handle_complete_pairing(
     };
 
     persist_pairing(daemon, username, &csk, completed)
+}
+
+pub(super) async fn resolve_ended_completion(
+    phase_rx: &mut tokio::sync::watch::Receiver<SessionPhase>,
+    ended_error: crate::pairing::PairingError,
+) -> ipc::AdminResponse {
+    let wait_res = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        phase_rx.wait_for(|p| matches!(p, SessionPhase::Finished | SessionPhase::Failed(_))),
+    )
+    .await;
+    match wait_res {
+        Ok(Ok(phase)) => match &*phase {
+            SessionPhase::Failed(reason) => err_resp(
+                ipc::AdminStatus::AdminError,
+                format!("Pairing session failed: {}", reason),
+            ),
+            SessionPhase::Finished => err_resp(
+                ipc::AdminStatus::AdminError,
+                "Pairing session already finished",
+            ),
+            SessionPhase::AwaitingPhone | SessionPhase::AwaitingSas(_) => err_resp(
+                ipc::AdminStatus::AdminError,
+                format!("Pairing completion failed: {}", ended_error),
+            ),
+        },
+        _ => err_resp(
+            ipc::AdminStatus::AdminError,
+            format!("Pairing completion failed: {}", ended_error),
+        ),
+    }
 }
 
 fn persist_pairing(

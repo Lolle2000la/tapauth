@@ -194,6 +194,7 @@ pub(crate) fn register_confirmation_linger(
 /// Returns `true` if a confirmation linger is currently active (including while
 /// its `finalize()` is still running), or `false` if no confirmation task holds
 /// the slot.
+#[cfg(any(feature = "ble", test))]
 pub(crate) fn preempt_confirmation_linger() -> bool {
     if let Ok(mut guard) = confirmation_linger_slot().lock() {
         if let Some(entry) = guard.as_mut() {
