@@ -165,6 +165,8 @@ install -m 0644 packaging/50-tapauthd.rules %{buildroot}%{_datadir}/polkit-1/rul
 %sysusers_create_compat %{_sysusersdir}/tapauth.conf
 %tmpfiles_create %{_tmpfilesdir}/tapauth.conf
 %systemd_post tapauthd.service tapauthd.socket
+echo "To use tapauth-config and desktop screen lockers, add your user to tapauthd-clients:"
+echo "  sudo usermod -aG tapauthd-clients <username>  (then log out and back in)"
 
 %preun
 %systemd_preun tapauthd.service tapauthd.socket

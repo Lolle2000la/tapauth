@@ -6,8 +6,8 @@ A graphical user interface for managing TapAuth authentication pairings on Linux
 
 - Pair new authentication devices
 - View and manage existing pairings
-- Automatic privilege escalation (runs as root when needed)
-- User-specific pairing management (preserves original username)
+- Unprivileged execution with PolKit-authorized daemon IPC
+- Per-user pairing management (keyed to the caller's UID)
 
 ## Installation
 
@@ -30,41 +30,25 @@ The install script will:
 
 ### Running
 
-The application can be launched in several ways:
+The application runs as your normal unprivileged user:
 
 ```bash
-# From terminal (will auto-elevate with pkexec/sudo)
+# From terminal
 tapauth-config
 
-# Via application menu
+# Or via application menu:
 # Search for "TapAuth Configuration" in your application launcher
-
-# Manually with pkexec
-pkexec tapauth-config
-
-# Manually with sudo
-sudo tapauth-config
 ```
 
-## Privilege Escalation
+## Authorization Model
 
-TapAuth Configuration GUI requires root privileges to manage system-wide authentication pairings in `/etc/tapauth/`.
+`tapauth-config` runs **unprivileged** and never requires `sudo` or `pkexec`. All privileged operations (pairing, device removal, CSK rotation, config saves) are delegated to `tapauthd` over its Unix-domain admin socket.
 
 **How it works:**
 
-1. When you run `tapauth-config`, it detects if it's running as root
-2. If not running as root, it automatically attempts privilege escalation:
-   - First tries `pkexec` (recommended - shows graphical authentication dialog)
-   - Falls back to `sudo` (terminal-based authentication)
-3. **Your original username is preserved** for pairing management
-4. All pairings are associated with the user who initiated the configuration
-
-**Security Model:**
-
-- The polkit policy requires administrator authentication
-- Even when running as root, pairings are tied to specific usernames
-- Alice's pairings can only authenticate Alice, not other users
-- Prevents privilege escalation attacks
+1. `tapauthd` identifies the calling user via `SO_PEERCRED` on the Unix socket.
+2. Mutating admin operations are authorized daemon-side via PolKit (`dev.rourunisen.tapauth.config.admin`), prompting your desktop PolKit agent when needed.
+3. **Your username is preserved** for pairing management, and all pairings are scoped to the authorized user(s) listed on the device.
 
 ## User-Specific Pairing
 
@@ -106,33 +90,20 @@ cargo build --release  # Release build
 ### Running Without Installation
 
 ```bash
-# Must be run with sudo/pkexec to access /etc/tapauth/
-sudo cargo run
-# or
-pkexec cargo run
+# Runs unprivileged; tapauthd handles PolKit authorization over the IPC socket
+cargo run
 ```
 
 ### Architecture
 
 The GUI uses:
 - **iced** framework for cross-platform UI
-- **shared** crate for crypto and protocol logic
-- **elevation** module to handle privilege escalation
-- Environment variable `TAPAUTH_ORIGINAL_USER` to preserve username
+- **shared** crate for crypto, config types, and IPC framing
+- **tapauthd** Unix socket IPC for all privileged state/config writes (authorized via PolKit)
 
 ## Troubleshooting
 
-### "Not running as root" error
-
-If you see this error, the automatic elevation failed. Try:
-
-```bash
-pkexec tapauth-config
-# or
-sudo tapauth-config
-```
-
-### pkexec authentication dialog doesn't appear
+### PolKit authentication dialog doesn't appear
 
 Some desktop environments may not have polkit authentication agents running. Install one:
 
@@ -147,14 +118,14 @@ sudo apt install polkit-kde-agent-1
 sudo apt install xfce-polkit
 ```
 
-### Permission denied accessing /etc/tapauth/
+### Permission denied connecting to tapauthd
 
-The configuration directory must be readable/writable by root. The application handles this automatically when run with proper privileges.
+Make sure `tapauthd.socket` is running and your user is in the `tapauthd-clients` group (created by the installer/package).
 
 ## Security Considerations
 
-1. **Privilege Separation**: Application elevates only when needed
-2. **Username Preservation**: Original user tracked even when running as root
+1. **Privilege Separation**: The GUI runs unprivileged and never writes `/etc/tapauth/` or `/var/lib/tapauth/` directly
+2. **Kernel-Verified Identity**: `tapauthd` resolves the caller via `SO_PEERCRED` and checks PolKit
 3. **Per-User Pairings**: Each pairing tied to specific username(s)
 4. **Audit Trail**: All operations logged for security monitoring
 5. **Polkit Integration**: Standard Linux authentication mechanism

@@ -23,10 +23,13 @@
     <string name="pairing_finalizing">Finalizing pairing…</string>
     <string name="pairing_success">Pairing Successful!</string>
     <string name="pairing_success_message">Your device is now paired and ready for authentication</string>
+    <string name="pairing_proof_undelivered">This phone saved the pairing, but it could not confirm that your computer received it, so your computer may not be paired. If it is not paired, remove the device here and pair again.</string>
     <string name="pairing_failed">Pairing Failed</string>
     <string name="pairing_user_cancelled">User cancelled</string>
     <string name="pairing_no_ip">No IP address available</string>
     <string name="pairing_cancelled_message">Pairing cancelled</string>
+    <string name="pairing_via_bluetooth">via Bluetooth</string>
+    <string name="pairing_via_network">via network</string>
 
     <!-- QR Scanner Screen -->
     <string name="scanner_title">Scan QR Code</string>
@@ -47,8 +50,12 @@
     <string name="home_title">TapAuth</string>
     <string name="home_udp_service">UDP Service</string>
     <string name="home_port_display">Port %1$d</string>
+    <string name="home_port_running">Port %1$d · Running</string>
+    <string name="home_port_stopped">Port %1$d · Stopped</string>
     <string name="home_ble_server">BLE GATT Server</string>
     <string name="home_ble_advertising">Advertising</string>
+    <string name="home_status_stopped">Stopped</string>
+    <string name="home_status_disabled">Disabled</string>
     <string name="home_pair_new_device">Pair New Device</string>
     <string name="home_paired_devices">Paired Devices</string>
     <string name="home_settings">Settings</string>
@@ -109,9 +116,17 @@
     <string name="settings_allow_background_dialog_message">To ensure TapAuth can respond to authentication requests while the app is closed, please allow the app to be excluded from battery optimizations. You will be taken to the system settings screen to do this.</string>
     <string name="settings_footer">TapAuth - Secure biometric authentication</string>
     <string name="settings_app_version">App Version</string>
-    <string name="settings_protocol_version">Protocol Version</string>
-    <string name="settings_encryption">Encryption</string>
     <string name="settings_key_exchange">Key Exchange</string>
-    <string name="settings_signing">Signing</string>
     <string name="settings_never">never</string>
+
+    <!-- Authentication Notification & Prompt -->
+    <string name="auth_prompt_title">Approve authentication</string>
+    <string name="auth_action_approve">Approve</string>
+    <string name="auth_action_deny">Deny</string>
+    <string name="auth_context_polkit">System administration (polkit-1)</string>
+    <string name="auth_context_service">Service: %1$s</string>
+    <string name="auth_context_terminal">Terminal</string>
+    <string name="auth_transport_local_network">Local Network</string>
+    <string name="auth_transport_bluetooth">Bluetooth</string>
+    <string name="auth_from_device_via">From %1$s via %2$s</string>
 </resources>

@@ -1178,13 +1178,16 @@ configure_pam() {
         if [[ "$CONFIGURE_PAM_LOGIN" == true ]]; then
             print_info "Configuring PAM for login (console/TTY)..."
             if ! grep -q "pam_tapauth.so" /etc/pam.d/login 2>/dev/null; then
-                # Insert after pam_env.so or at beginning of auth section
-                if grep -q "pam_env.so" /etc/pam.d/login; then
+                # Never insert ahead of pam_securetty.so (would bypass root TTY restrictions).
+                if grep -q "pam_securetty.so" /etc/pam.d/login; then
+                    sed -i "/pam_securetty.so/a $pam_line" /etc/pam.d/login
+                    print_success "Configured PAM for login (after pam_securetty.so)"
+                elif grep -q "pam_env.so" /etc/pam.d/login; then
                     sed -i "/pam_env.so/a $pam_line" /etc/pam.d/login
+                    print_success "Configured PAM for login (after pam_env.so)"
                 else
-                    sed -i "1i $pam_line" /etc/pam.d/login
+                    print_warning "Could not find pam_securetty.so or pam_env.so in /etc/pam.d/login; skipping automatic insertion to avoid bypassing root TTY checks"
                 fi
-                print_success "Configured PAM for login"
             else
                 print_warning "PAM login already configured"
             fi
@@ -1196,12 +1199,26 @@ configure_pam() {
             print_info "Configuring PAM for su (root shells via 'su')..."
             if [[ -f "$su_file" ]]; then
                 if ! grep -q "pam_tapauth.so" "$su_file" 2>/dev/null; then
-                    if grep -q "pam_env.so" "$su_file"; then
-                        sed -i "/pam_env.so/a $pam_line" "$su_file"
+                    # Never insert ahead of pam_wheel.so (would let non-wheel users bypass wheel).
+                    if grep -q "pam_wheel.so" "$su_file"; then
+                        sed -i "/pam_wheel.so/a $pam_line" "$su_file"
+                    elif grep -q "pam_rootok.so" "$su_file"; then
+                        sed -i "/pam_rootok.so/a $pam_line" "$su_file"
                     else
-                        sed -i "1i $pam_line" "$su_file"
+                        print_warning "Could not find pam_wheel.so or pam_rootok.so in $su_file; add '$pam_line' manually after pam_wheel.so"
                     fi
-                    print_success "Configured PAM for su"
+                    if grep -qE '^[[:space:]]*auth[[:space:]].*pam_wheel\.so' "$su_file" && grep -q "pam_tapauth.so" "$su_file"; then
+                        local wheel_line tap_line
+                        wheel_line=$(grep -nE '^[[:space:]]*auth[[:space:]].*pam_wheel\.so' "$su_file" | head -n1 | cut -d: -f1)
+                        tap_line=$(grep -n "pam_tapauth.so" "$su_file" | head -n1 | cut -d: -f1)
+                        if [[ -n "$wheel_line" && -n "$tap_line" && "$tap_line" -le "$wheel_line" ]]; then
+                            print_error "pam_tapauth.so was placed at or before pam_wheel.so in $su_file; aborting"
+                            exit 1
+                        fi
+                    fi
+                    if grep -q "pam_tapauth.so" "$su_file" 2>/dev/null; then
+                        print_success "Configured PAM for su"
+                    fi
                 else
                     print_warning "PAM su already configured"
                 fi
@@ -1216,12 +1233,25 @@ configure_pam() {
             print_info "Configuring PAM for su-l (root shells via 'su -')..."
             if [[ -f "$su_l_file" ]]; then
                 if ! grep -q "pam_tapauth.so" "$su_l_file" 2>/dev/null; then
-                    if grep -q "pam_env.so" "$su_l_file"; then
-                        sed -i "/pam_env.so/a $pam_line" "$su_l_file"
+                    if grep -q "pam_wheel.so" "$su_l_file"; then
+                        sed -i "/pam_wheel.so/a $pam_line" "$su_l_file"
+                    elif grep -q "pam_rootok.so" "$su_l_file"; then
+                        sed -i "/pam_rootok.so/a $pam_line" "$su_l_file"
                     else
-                        sed -i "1i $pam_line" "$su_l_file"
+                        print_warning "Could not find pam_wheel.so or pam_rootok.so in $su_l_file; add '$pam_line' manually after pam_wheel.so"
                     fi
-                    print_success "Configured PAM for su-l"
+                    if grep -qE '^[[:space:]]*auth[[:space:]].*pam_wheel\.so' "$su_l_file" && grep -q "pam_tapauth.so" "$su_l_file"; then
+                        local wheel_line tap_line
+                        wheel_line=$(grep -nE '^[[:space:]]*auth[[:space:]].*pam_wheel\.so' "$su_l_file" | head -n1 | cut -d: -f1)
+                        tap_line=$(grep -n "pam_tapauth.so" "$su_l_file" | head -n1 | cut -d: -f1)
+                        if [[ -n "$wheel_line" && -n "$tap_line" && "$tap_line" -le "$wheel_line" ]]; then
+                            print_error "pam_tapauth.so was placed at or before pam_wheel.so in $su_l_file; aborting"
+                            exit 1
+                        fi
+                    fi
+                    if grep -q "pam_tapauth.so" "$su_l_file" 2>/dev/null; then
+                        print_success "Configured PAM for su-l"
+                    fi
                 else
                     print_warning "PAM su-l already configured"
                 fi

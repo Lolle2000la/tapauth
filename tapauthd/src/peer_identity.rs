@@ -59,6 +59,28 @@ pub fn resolve_peer(pid: i32, uid: u32) -> Result<PeerIdentity, PeerIdentityErro
     })
 }
 
+/// Read the kernel audit `loginuid` for `pid`, returning `None` if unreadable
+/// or unset (`4294967295` / `u32::MAX`).
+pub fn read_loginuid(pid: i32) -> Option<u32> {
+    if pid <= 0 {
+        return None;
+    }
+    let content = std::fs::read_to_string(format!("/proc/{pid}/loginuid")).ok()?;
+    let parsed = content.trim().parse::<u32>().ok()?;
+    if parsed == u32::MAX {
+        None
+    } else {
+        Some(parsed)
+    }
+}
+
+/// Fairness bucket key for concurrent PAM attempt limiting: prefers the kernel
+/// `loginuid` (which survives `sudo`/`su` setuid euid=0 transitions), falling
+/// back to the socket peer's effective `caller_uid`.
+pub fn attempt_bucket_key(pid: i32, caller_uid: u32) -> u32 {
+    read_loginuid(pid).unwrap_or(caller_uid)
+}
+
 fn read_process_start_time(pid: i32) -> Result<u64, PeerIdentityError> {
     let stat_path = format!("/proc/{}/stat", pid);
     let stat_content = std::fs::read_to_string(&stat_path)

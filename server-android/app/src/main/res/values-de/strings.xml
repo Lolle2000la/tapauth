@@ -47,8 +47,12 @@
     <string name="home_title">TapAuth</string>
     <string name="home_udp_service">UDP-Dienst</string>
     <string name="home_port_display">Port %1$d</string>
+    <string name="home_port_running">Port %1$d · Aktiv</string>
+    <string name="home_port_stopped">Port %1$d · Gestoppt</string>
     <string name="home_ble_server">BLE GATT-Server</string>
     <string name="home_ble_advertising">Werbend (Advertising)</string>
+    <string name="home_status_stopped">Gestoppt</string>
+    <string name="home_status_disabled">Deaktiviert</string>
     <string name="home_pair_new_device">Neues Gerät koppeln</string>
     <string name="home_paired_devices">Gekoppelte Geräte</string>
     <string name="home_settings">Einstellungen</string>
@@ -109,9 +113,17 @@
     <string name="settings_allow_background_dialog_message">Damit TapAuth auf Authentifizierungsanfragen reagieren kann, während die App geschlossen ist, erlauben Sie bitte, dass die App von Akku-Optimierungen ausgeschlossen wird. Sie werden zum Systemeinstellungsbildschirm weitergeleitet.</string>
     <string name="settings_footer">TapAuth – Sichere biometrische Authentifizierung</string>
     <string name="settings_app_version">App-Version</string>
-    <string name="settings_protocol_version">Protokoll-Version</string>
-    <string name="settings_encryption">Verschlüsselung</string>
     <string name="settings_key_exchange">Schlüsselaustausch</string>
-    <string name="settings_signing">Signierung</string>
     <string name="settings_never">nie</string>
+
+    <!-- Authentifizierungsbenachrichtigung & -abfrage -->
+    <string name="auth_prompt_title">Authentifizierung bestätigen</string>
+    <string name="auth_action_approve">Genehmigen</string>
+    <string name="auth_action_deny">Ablehnen</string>
+    <string name="auth_context_polkit">Systemverwaltung (polkit-1)</string>
+    <string name="auth_context_service">Dienst: %1$s</string>
+    <string name="auth_context_terminal">Terminal</string>
+    <string name="auth_transport_local_network">Lokales Netzwerk</string>
+    <string name="auth_transport_bluetooth">Bluetooth</string>
+    <string name="auth_from_device_via">Von %1$s über %2$s</string>
 </resources>

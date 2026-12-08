@@ -1,5 +1,9 @@
 package dev.rourunisen.tapauth.service
 
+import java.util.concurrent.CyclicBarrier
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -86,5 +90,51 @@ class ReplayMitigationCacheTest {
             "Challenge should be accepted after cache clear",
             cache.isReplay(challenge, now),
         )
+    }
+
+    @Test
+    fun testExpiredEntryIsNotTreatedAsReplay() {
+        val challenge = ByteArray(32) { (it + 70).toByte() }
+
+        assertFalse(cache.isReplay(challenge, now))
+        assertTrue(cache.isReplay(challenge, now))
+
+        // Advance past CACHE_EXPIRY_SECONDS (120s)
+        now += 121
+        assertFalse(
+            "Expired entry should be evicted and accepted when timestamp is fresh",
+            cache.isReplay(challenge, now),
+        )
+    }
+
+    @Test
+    fun testConcurrentDuplicateChallengeAcceptedExactlyOnce() {
+        val threadCount = 8
+        val rounds = 50
+        val executor = Executors.newFixedThreadPool(threadCount)
+        try {
+            repeat(rounds) { round ->
+                val challenge = ByteArray(32) { (it + round).toByte() }
+                val barrier = CyclicBarrier(threadCount)
+                val acceptedCount = AtomicInteger(0)
+                val futures =
+                    (0 until threadCount).map {
+                        executor.submit {
+                            barrier.await()
+                            if (!cache.isReplay(challenge, now)) {
+                                acceptedCount.incrementAndGet()
+                            }
+                        }
+                    }
+                futures.forEach { it.get() }
+                assertEquals(
+                    "Round $round: duplicate concurrent challenge must be accepted exactly once",
+                    1,
+                    acceptedCount.get(),
+                )
+            }
+        } finally {
+            executor.shutdownNow()
+        }
     }
 }

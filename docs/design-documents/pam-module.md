@@ -19,7 +19,7 @@ The module authenticates the stack's `PAM_USER`. On `su` that is the target acco
 
 Six roles. **Caller classification** reads the caller's own facts — service name, process identity, GDM reauthentication flag — and decides between skipping and participating; **refinement** is the second, config-dependent pass, which can only add a remote refusal. The **plan** turns the selected flow and the terminal finding into a deadline, an announcement and a terminal policy. The **transaction** owns the request and its lifecycle: handoff, reuse lookup, arming once the request is on the wire, mechanism, conclusion, and at most one message. The three **mechanisms** are the conversation shapes, and the **outcome mapping** is the single place a verdict becomes a `PAM_*` code.
 
-Classification calls refinement, the transaction calls the plan and then exactly one mechanism, and every path ends in the outcome mapping. The `client-pam` crate documentation says where each of these lives.
+The module orchestrates classification, optional config loading/refinement, and the transaction lifecycle: `orchestrate` (`client-pam/src/pam_logic.rs`) runs `classify`, returns early on `Skip`, loads config and runs `refine`, then runs the transaction (`PreCollected` executes `handoff` before any `Plan` exists; `Threaded` / `Sequential` build a `Plan`, select one mechanism, and every path ends in the outcome mapping). The `client-pam` crate documentation says where each of these lives.
 
 ## Request lifecycle
 
@@ -57,7 +57,7 @@ sequenceDiagram
     Daemon-->>Module: PamAuthenticateResponse
     Module->>Module: conclude, emit one notice
     Module->>Module: record, map to a PAM code
-    Module-->>Host: PAM_SUCCESS, PAM_PERM_DENIED, PAM_AUTHINFO_UNAVAIL, PAM_AUTH_ERR or PAM_USER_UNKNOWN
+    Module-->>Host: PAM_SUCCESS, PAM_PERM_DENIED, PAM_AUTHINFO_UNAVAIL or PAM_AUTH_ERR
 ```
 
 An `opt` marked *early exit* returns from the call; the steps after it do not run. Within a transaction, the tty probe runs after the reuse lookup, and the request is armed only once `connect` and `send` have both succeeded.
@@ -188,7 +188,7 @@ A response that the loop reads is the verdict; the worker is cancelled and joine
 | :--- | :--- |
 | Selected by | `GdmReauthWorker`, `PolkitAgent`, `KscreenlockerWorker`, `Hyprlock`, `Xsecurelock`, `PolkitServiceWithoutProc` |
 | Threads | `pam_get_authtok` on a worker pthread; the calling thread polls the daemon fd and a self-pipe |
-| Daemon sees | the request; a cancel on the live connection when a password is submitted or the dialog fails; no cancel on timeout |
+| Daemon sees | the request; a cancel on the live connection when a password is submitted or the dialog fails (or on a fresh connection if `pipe2` / `pthread_create` fails after arming); no cancel on timeout |
 | User sees | the host's password dialog and the phone prompt together; a submitted password wins over a response that becomes readable at the same moment, and otherwise the first of the two ends the wait |
 | Phone never answers | `pam_operation_timeout_secs` expires, the worker is cancelled and joined, `PAM_AUTHINFO_UNAVAIL`; the module does not dismiss the host's dialog, and whatever module follows in the stack drives the next prompt |
 
@@ -226,7 +226,7 @@ sequenceDiagram
 | :--- | :--- |
 | Selected by | `DefaultSequential` |
 | Threads | everything on the calling thread; `pam_conv` is never touched |
-| Daemon sees | the request; a cancel on terminal Enter (`tty-skip`), or without a terminal on an IPC failure (`gui-ipc-error`, sent on a fresh connection); no cancel on timeout |
+| Daemon sees | the request; a cancel on a fresh connection on terminal Enter (`tty-skip`) or without a terminal on an IPC failure (`gui-ipc-error`); no cancel on timeout |
 | User sees | a wait notice; with a terminal, Enter skips at once; without one, nothing until the deadline or an IPC failure, then the stack's password prompt |
 | Phone never answers | the deadline expires, `PAM_AUTHINFO_UNAVAIL`, and the next module prompts for a password |
 
@@ -278,7 +278,7 @@ The remote refusal covers the built-in names before the config read and any `pam
 | Sequential | absent | gui-bounded | `pam_gui_timeout_secs` (30 s), clamped to the operation timeout |
 | Pre-collected | — | none | — |
 
-The plan picks its deadline from the flow's terminal shape and from whether a terminal was found; resolving it to seconds saturates instead of overflowing, and the transaction adds those seconds to the current instant and sends the same value to the daemon, so both sides expire together.
+The plan picks its deadline from the flow's terminal shape and from whether a terminal was found; both `pam_operation_timeout_secs` and `pam_gui_timeout_secs` are clamped at TOML parse time to `MAX_PAM_TIMEOUT_SECS = 600` (`shared::config::bounded_pam_timeout`, with a warning) so attempts cannot outlast Android's in-flight challenge prune. Resolving the plan deadline to seconds saturates instead of overflowing, and the transaction adds those seconds to the current instant and sends the same value to the daemon, so both sides expire together.
 
 The clamp is the gui timeout bounded by the operation timeout and applies only to a sequential host that finds no terminal. Every sequential host attempts the probe and no threaded host does — decided from the flow alone, before any terminal is known — so a host without a terminal comes back empty, and only then does its deadline become the clamped gui-bounded one.
 
@@ -380,3 +380,4 @@ A rule's failure direction decides which conversations it may select, so choose 
 - No test covers a daemon-side deduplication of two identical requests.
 - The Fedora/Arch shared stack (`system-auth`, `password-auth`) is not verified to reach sshd.
 - No mutation or fuzz gate covers rule ordering.
+- `pam_sm_acct_mgmt`, `pam_sm_open_session`, `pam_sm_close_session`, and `pam_sm_chauthtok` are no-op stubs returning `PAM_SUCCESS`; `pam_tapauth.so` must only be configured in `auth` stacks (`client-pam/src/lib.rs`).

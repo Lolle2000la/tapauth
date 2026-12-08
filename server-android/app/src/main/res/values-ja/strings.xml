@@ -47,8 +47,12 @@
     <string name="home_title">TapAuth</string>
     <string name="home_udp_service">UDPサービス</string>
     <string name="home_port_display">ポート %1$d</string>
+    <string name="home_port_running">ポート %1$d · 実行中</string>
+    <string name="home_port_stopped">ポート %1$d · 停止</string>
     <string name="home_ble_server">BLE GATTサーバー</string>
     <string name="home_ble_advertising">アドバタイズ中</string>
+    <string name="home_status_stopped">停止</string>
+    <string name="home_status_disabled">無効</string>
     <string name="home_pair_new_device">新しいデバイスをペアリング</string>
     <string name="home_paired_devices">ペアリング済みデバイス</string>
     <string name="home_settings">設定</string>
@@ -109,9 +113,17 @@
     <string name="settings_allow_background_dialog_message">アプリが閉じているときにもTapAuthが認証リクエストに応答できるようにするには、アプリをバッテリー最適化の対象から除外してください。システム設定画面に移動します。</string>
     <string name="settings_footer">TapAuth – 安全な生体認証</string>
     <string name="settings_app_version">アプリバージョン</string>
-    <string name="settings_protocol_version">プロトコルバージョン</string>
-    <string name="settings_encryption">暗号化</string>
     <string name="settings_key_exchange">鍵交換</string>
-    <string name="settings_signing">署名</string>
     <string name="settings_never">なし</string>
+
+    <!-- 認証通知と生体認証プロンプト -->
+    <string name="auth_prompt_title">認証を承認</string>
+    <string name="auth_action_approve">承認</string>
+    <string name="auth_action_deny">拒否</string>
+    <string name="auth_context_polkit">システム管理 (polkit-1)</string>
+    <string name="auth_context_service">サービス：%1$s</string>
+    <string name="auth_context_terminal">ターミナル</string>
+    <string name="auth_transport_local_network">ローカルネットワーク</string>
+    <string name="auth_transport_bluetooth">Bluetooth</string>
+    <string name="auth_from_device_via">%1$s から %2$s 経由</string>
 </resources>

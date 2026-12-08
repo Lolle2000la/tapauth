@@ -1,5 +1,4 @@
 use std::time::Duration;
-use tokio::time::sleep;
 
 /// Retry intervals for client authentication requests (exponential backoff)
 pub fn get_client_retry_interval(attempt: u32) -> Duration {
@@ -9,6 +8,7 @@ pub fn get_client_retry_interval(attempt: u32) -> Duration {
 }
 
 /// Retry interval for server responses (fixed)
+#[cfg(test)]
 pub fn get_server_retry_interval() -> Duration {
     Duration::from_millis(500)
 }
@@ -16,36 +16,6 @@ pub fn get_server_retry_interval() -> Duration {
 /// Session timeout
 pub fn get_session_timeout() -> Duration {
     Duration::from_secs(120)
-}
-
-/// Retransmission helper for client
-pub async fn retransmit_with_backoff<F, T, E>(
-    mut send_fn: F,
-    max_duration: Duration,
-) -> Result<Option<T>, E>
-where
-    F: FnMut(u32) -> Result<Option<T>, E>,
-{
-    let start = std::time::Instant::now();
-    let mut attempt = 0u32;
-
-    loop {
-        match send_fn(attempt)? {
-            Some(result) => return Ok(Some(result)),
-            None => {
-                if start.elapsed() >= max_duration {
-                    break;
-                }
-
-                let interval = get_client_retry_interval(attempt);
-                sleep(interval).await;
-                attempt += 1;
-            }
-        }
-    }
-
-    // Timed out without success
-    Ok(None)
 }
 
 #[cfg(test)]

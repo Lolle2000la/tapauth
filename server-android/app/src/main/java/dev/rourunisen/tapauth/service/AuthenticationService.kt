@@ -17,7 +17,16 @@ import android.os.PowerManager
 import android.util.Log
 import androidx.core.app.ActivityCompat
 import dev.rourunisen.tapauth.TapAuthApplication
-import dev.rourunisen.tapauth.crypto.TapAuthCrypto
+import dev.rourunisen.tapauth.crypto.TapauthException
+import dev.rourunisen.tapauth.crypto.WrapperPayloadType
+import dev.rourunisen.tapauth.crypto.createDenialWrapperMessage
+import dev.rourunisen.tapauth.crypto.createGrantWrapperMessage
+import dev.rourunisen.tapauth.crypto.decryptEncryptedPacket
+import dev.rourunisen.tapauth.crypto.determineMessageType as determineWrapperMessageType
+import dev.rourunisen.tapauth.crypto.extractTemporalIdentifier
+import dev.rourunisen.tapauth.crypto.parseAndVerifyAuthCancel
+import dev.rourunisen.tapauth.crypto.parseAndVerifyAuthRequest
+import dev.rourunisen.tapauth.crypto.parseAndVerifyGrantConfirmation
 import dev.rourunisen.tapauth.data.DeviceRepository
 import java.net.DatagramPacket
 import java.net.InetAddress
@@ -40,8 +49,9 @@ class AuthenticationService : Service() {
     private val replayMitigationCache = ReplayMitigationCache.getInstance()
     private val retransmissionManager = RetransmissionManager.getInstance()
     private val transportLockManager = TransportLockManager.getInstance()
-    private val requestRateLimiter = RequestRateLimiter()
+    private val requestRateLimiter = RequestRateLimiter.getInstance()
     private lateinit var temporalIdCache: TemporalIdCache
+    private lateinit var inboundPacketGate: InboundPacketGate
     private lateinit var appConfig: dev.rourunisen.tapauth.data.AppConfiguration
     private var connectivityManager: ConnectivityManager? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
@@ -76,8 +86,10 @@ class AuthenticationService : Service() {
         //   IPv6: transient link-local (ff12::/16); low 32 bits are inside the
         //         IANA "Reserved for Private Use" dynamic group-id range
         //         (0xFD000000-0xFDFFFFFF, RFC 10028).
-        private val IPV4_MULTICAST_GROUP: InetAddress = InetAddress.getByName("239.255.26.44")
-        private val IPV6_MULTICAST_GROUP: InetAddress = InetAddress.getByName("ff12::fdec:fc27")
+        // Internal, not private: `SharedProtocolLiteralsTest` pins both against the literals
+        // `shared/src/network.rs` publishes.
+        internal val IPV4_MULTICAST_GROUP: InetAddress = InetAddress.getByName("239.255.26.44")
+        internal val IPV6_MULTICAST_GROUP: InetAddress = InetAddress.getByName("ff12::fdec:fc27")
         // Debounce delay for multicast rejoin operations (milliseconds)
         private const val REJOIN_DEBOUNCE_MS = 500L
 
@@ -131,6 +143,17 @@ class AuthenticationService : Service() {
         keypairRepository = dev.rourunisen.tapauth.data.KeypairRepository(this)
         appConfig = dev.rourunisen.tapauth.data.AppConfiguration.getInstance(this)
         temporalIdCache = TemporalIdCache(deviceRepository, serviceScope)
+        inboundPacketGate =
+            InboundPacketGate(
+                nowMs = { android.os.SystemClock.elapsedRealtime() },
+                onDropLog = { message -> Log.w(TAG, message) },
+                extractTemporalId = { data -> extractTemporalIdFromPacket(data) },
+                lookupTemporalId = { temporalId ->
+                    val (isValid, deviceId) = temporalIdCache.isValidTemporalId(temporalId)
+                    if (isValid) deviceId else null
+                },
+                launchWork = { block -> serviceScope.launch { block() } },
+            )
 
         // Start as foreground immediately to prevent ForegroundServiceDidNotStartInTimeException
         // This is critical on Android 12+ when started via startForegroundService()
@@ -318,7 +341,9 @@ class AuthenticationService : Service() {
                                 "Will respond to ${senderAddress.hostAddress}:${appConfig.udpPort} (configured port)",
                             )
 
-                            launch { handleIncomingPacket(data, senderAddress, senderPort) }
+                            inboundPacketGate.submit(data) { deviceId ->
+                                handleIncomingPacket(data, senderAddress, senderPort, deviceId)
+                            }
                         } catch (e: SocketException) {
                             break
                         } catch (e: Exception) {
@@ -516,65 +541,37 @@ class AuthenticationService : Service() {
         }
     }
 
-    /** Handle incoming packet and route to appropriate handler based on message type */
+    /** Handle incoming packet after temporal-ID gate validation and route to handler. */
     @Suppress("UNUSED_PARAMETER")
     private suspend fun handleIncomingPacket(
         data: ByteArray,
         senderAddress: InetAddress,
         senderPort: Int,
+        deviceId: String,
     ) {
         try {
             Log.d(
                 TAG,
-                "Processing packet (${data.size} bytes) from ${senderAddress.hostAddress}:$senderPort",
+                "Processing packet (${data.size} bytes) from ${senderAddress.hostAddress}:$senderPort for device: $deviceId",
             )
 
-            // Step 0: Pre-authentication DoS mitigation
-            // Extract temporal_identifier from EncryptedPacket and check against cache
-            // This avoids expensive decryption on invalid packets
-            if (data.size < 16) {
-                Log.w(TAG, "Packet too small, dropping")
-                return
-            }
-
-            // EncryptedPacket has temporal_identifier as first field (16 bytes)
-            // We need to parse the protobuf to extract it properly
-            val temporalId =
-                try {
-                    extractTemporalIdFromPacket(data)
-                } catch (e: Exception) {
-                    Log.w(TAG, "Failed to extract temporal ID", e)
-                    return
-                }
-
-            if (temporalId == null) {
-                Log.w(TAG, "No temporal ID in packet, dropping")
-                return
-            }
-
-            // Check temporal ID cache (O(1) lookup)
-            val (isValid, deviceId) = temporalIdCache.isValidTemporalId(temporalId)
-            if (!isValid) {
-                Log.w(TAG, "Invalid temporal ID, silently dropping packet (DoS mitigation)")
-                return
-            }
-
-            Log.d(TAG, "Temporal ID valid for device: $deviceId")
-
-            // Now we know it's from a paired device, proceed with full decryption
-            // and message routing
-
             // Get the device
-            val device = deviceRepository.getPairedDevice(deviceId!!)
+            val device = deviceRepository.getPairedDevice(deviceId)
             if (device == null) {
                 Log.w(TAG, "Device not found: $deviceId")
                 return
             }
 
-            // Decrypt the EncryptedPacket to get WrapperMessage
+            // Decrypt the EncryptedPacket to get WrapperMessage. The packet's own
+            // `encryption_algorithm` must match the algorithm this pairing negotiated, so Rust
+            // rejects an algorithm downgrade before it verifies the AEAD tag.
             val wrapperMessage =
                 try {
-                    dev.rourunisen.tapauth.crypto.decryptEncryptedPacket(device.csk, data)
+                    decryptEncryptedPacket(
+                        data,
+                        device.csk,
+                        device.symmetricAlgorithm,
+                    )
                 } catch (e: Exception) {
                     Log.e(TAG, "Failed to decrypt packet", e)
                     return
@@ -584,7 +581,7 @@ class AuthenticationService : Service() {
             // The WrapperMessage has a oneof field for different message types
             val messageType =
                 try {
-                    determineMessageType(wrapperMessage)
+                    determineWrapperMessageType(wrapperMessage)
                 } catch (e: Exception) {
                     Log.e(TAG, "Failed to determine message type", e)
                     return
@@ -592,31 +589,25 @@ class AuthenticationService : Service() {
 
             Log.d(TAG, "Message type: $messageType")
 
-            // Route to appropriate handler
+            // Route to appropriate handler (exhaustive over WrapperPayloadType; no else fallback).
             when (messageType) {
-                MessageType.AUTH_REQUEST -> {
+                WrapperPayloadType.AUTH_REQUEST -> {
                     handleAuthRequest(wrapperMessage, device, senderAddress, senderPort)
                 }
-                MessageType.GRANT_CONFIRMATION -> {
+                WrapperPayloadType.GRANT_CONFIRMATION -> {
                     handleGrantConfirmation(wrapperMessage, device)
                 }
-                MessageType.AUTH_CANCEL -> {
+                WrapperPayloadType.AUTH_CANCEL -> {
                     handleAuthCancel(wrapperMessage, device)
                 }
-                else -> {
-                    Log.w(TAG, "Unknown message type, ignoring")
+                WrapperPayloadType.AUTH_GRANT,
+                WrapperPayloadType.AUTH_DENIAL -> {
+                    Log.w(TAG, "Unexpected server-originated message type $messageType, ignoring")
                 }
             }
         } catch (e: Exception) {
             Log.e(TAG, "Failed to handle incoming packet", e)
         }
-    }
-
-    private enum class MessageType {
-        AUTH_REQUEST,
-        GRANT_CONFIRMATION,
-        AUTH_CANCEL,
-        UNKNOWN,
     }
 
     /**
@@ -627,25 +618,10 @@ class AuthenticationService : Service() {
      */
     private fun extractTemporalIdFromPacket(data: ByteArray): ByteArray? {
         return try {
-            TapAuthCrypto.extractTemporalIdentifier(data)
+            extractTemporalIdentifier(data)
         } catch (e: Exception) {
             Log.w(TAG, "Failed to extract temporal ID from packet", e)
             null
-        }
-    }
-
-    private fun determineMessageType(wrapperMessage: ByteArray): MessageType {
-        return try {
-            val typeStr = TapAuthCrypto.determineMessageType(wrapperMessage)
-            when (typeStr) {
-                "AUTH_REQUEST" -> MessageType.AUTH_REQUEST
-                "GRANT_CONFIRMATION" -> MessageType.GRANT_CONFIRMATION
-                "AUTH_CANCEL" -> MessageType.AUTH_CANCEL
-                else -> MessageType.UNKNOWN
-            }
-        } catch (e: Exception) {
-            Log.w(TAG, "Failed to determine message type", e)
-            MessageType.UNKNOWN
         }
     }
 
@@ -664,24 +640,43 @@ class AuthenticationService : Service() {
         device: dev.rourunisen.tapauth.data.PairedDevice,
     ) {
         try {
-            Log.d(TAG, "Handling GrantConfirmation from device: ${device.displayName}")
+            Log.d(
+                TAG,
+                "Handling GrantConfirmation from device: ${scrubLogValue(device.displayName)}",
+            )
 
-            // Parse the confirmation
-            val confirmation =
+            // Rust verifies the WrapperMessage Ed25519 signature against the paired Client key
+            // before it parses the inner message, and returns the acknowledged challenge. An
+            // unverified confirmation must not stop retransmission nor mark anything confirmed, so
+            // both failure paths return here.
+            val challengeBytes =
                 try {
-                    dev.rourunisen.tapauth.protocol.ProtobufParser.parseGrantConfirmation(
+                    parseAndVerifyGrantConfirmation(
                         wrapperMessage,
+                        device.publicKey,
+                        device.protocolVersion,
+                        device.signatureAlgorithm,
                     )
-                } catch (e: Exception) {
-                    Log.e(TAG, "Failed to parse GrantConfirmation", e)
+                } catch (e: TapauthException.Security) {
+                    Log.w(
+                        TAG,
+                        "GrantConfirmation failed signature verification for device ${device.deviceId}; ignoring unverified confirmation",
+                        e,
+                    )
+                    return
+                } catch (e: TapauthException.Io) {
+                    Log.w(
+                        TAG,
+                        "Malformed GrantConfirmation from device ${device.deviceId}; ignoring",
+                        e,
+                    )
                     return
                 }
 
-            Log.d(TAG, "GrantConfirmation received for challenge: ${confirmation.challenge}")
-
-            // Decode Base64 challenge to ByteArray for retransmission manager
-            val challengeBytes =
-                android.util.Base64.decode(confirmation.challenge, android.util.Base64.NO_WRAP)
+            Log.d(
+                TAG,
+                "Verified GrantConfirmation for challenge: ${challengeBytes.toHexPreview()}",
+            )
 
             // Stop retransmission for this challenge
             retransmissionManager.stopRetransmission(challengeBytes)
@@ -691,7 +686,7 @@ class AuthenticationService : Service() {
 
             Log.d(
                 TAG,
-                "Stopped retransmission and reset rate limiter for device: ${device.displayName}",
+                "Stopped retransmission and reset rate limiter for device: ${scrubLogValue(device.displayName)}",
             )
         } catch (e: Exception) {
             Log.e(TAG, "Failed to handle GrantConfirmation", e)
@@ -703,24 +698,44 @@ class AuthenticationService : Service() {
         device: dev.rourunisen.tapauth.data.PairedDevice,
     ) {
         try {
-            Log.d(TAG, "Handling AuthenticationCancel from device: ${device.displayName}")
+            Log.d(
+                TAG,
+                "Handling AuthenticationCancel from device: ${scrubLogValue(device.displayName)}",
+            )
 
-            // Parse the cancel message
-            val cancel =
+            // Only a cancel whose WrapperMessage signature verifies against the paired Client key
+            // may dismiss the prompt or cancel the pending grace window. Rust verifies the
+            // signature before parsing and returns the cancelled challenge, so an unverified (or
+            // unparseable) cancel is ignored outright — it never reaches the prompt or the
+            // retransmission manager.
+            val challengeBytes =
                 try {
-                    dev.rourunisen.tapauth.protocol.ProtobufParser.parseAuthenticationCancel(
+                    parseAndVerifyAuthCancel(
                         wrapperMessage,
+                        device.publicKey,
+                        device.protocolVersion,
+                        device.signatureAlgorithm,
                     )
-                } catch (e: Exception) {
-                    Log.e(TAG, "Failed to parse AuthenticationCancel", e)
+                } catch (e: TapauthException.Security) {
+                    Log.w(
+                        TAG,
+                        "AuthenticationCancel failed signature verification for device ${device.deviceId}; ignoring unverified cancel",
+                        e,
+                    )
+                    return
+                } catch (e: TapauthException.Io) {
+                    Log.w(
+                        TAG,
+                        "Malformed AuthenticationCancel from device ${device.deviceId}; ignoring",
+                        e,
+                    )
                     return
                 }
 
-            Log.d(TAG, "AuthenticationCancel received for challenge: ${cancel.challenge}")
-
-            // Decode Base64 challenge to ByteArray for retransmission manager
-            val challengeBytes =
-                android.util.Base64.decode(cancel.challenge, android.util.Base64.NO_WRAP)
+            Log.d(
+                TAG,
+                "Verified AuthenticationCancel for challenge: ${challengeBytes.toHexPreview()}",
+            )
             Log.d(TAG, "Processing AuthenticationCancel for challenge")
 
             // Stop retransmission for this challenge
@@ -749,7 +764,7 @@ class AuthenticationService : Service() {
 
             Log.d(
                 TAG,
-                "Stopped retransmission, dismissed notifications, and notified BLE for device: ${device.displayName}",
+                "Stopped retransmission, dismissed notifications, and notified BLE for device: ${scrubLogValue(device.displayName)}",
             )
         } catch (e: Exception) {
             Log.e(TAG, "Failed to handle AuthenticationCancel", e)
@@ -763,49 +778,83 @@ class AuthenticationService : Service() {
         senderPort: Int,
     ) {
         try {
-            Log.d(TAG, "Handling AuthenticationRequest from device: ${device.displayName}")
+            Log.d(
+                TAG,
+                "Handling AuthenticationRequest from device: ${scrubLogValue(device.displayName)}",
+            )
 
-            // Post-authentication rate limiting
-            // Use a hash of the message payload as request identifier for de-duplication.
-            // Retransmissions and multi-transport deliveries of the same request will have
-            // identical wrapperMessage bytes after decryption, so they produce the same hash.
-            val requestId = TapAuthCrypto.sha256(wrapperMessage)
-            if (!requestRateLimiter.shouldAcceptRequest(device.publicKey.toHex(), requestId)) {
-                Log.w(TAG, "Rate limiting auth request from device: ${device.displayName}")
+            // Post-authentication rate limiting. One limiter, one key material and one request
+            // identifier for both transports: RequestRateLimiter.shouldAcceptAuthenticatedRequest
+            // keys on the paired Client's public key and hashes the WrapperMessage, so a
+            // retransmission or a multi-transport delivery of this same request is recognised as
+            // the same request rather than as fresh traffic.
+            if (
+                !requestRateLimiter.shouldAcceptAuthenticatedRequest(
+                    device.publicKey,
+                    wrapperMessage,
+                )
+            ) {
+                Log.w(
+                    TAG,
+                    "Rate limiting auth request from device: ${scrubLogValue(device.displayName)}",
+                )
                 return
             }
 
-            // Parse the AuthenticationRequest from WrapperMessage
+            // Parse and verify the AuthenticationRequest. Rust verifies the WrapperMessage Ed25519
+            // signature against the paired Client key BEFORE parsing the payload, so everything
+            // below operates on a request the Client actually signed. A bad signature throws, and
+            // an unverified request is dropped here — it never reaches the replay cache, the
+            // prompt, or a response.
             val authRequest =
                 try {
-                    dev.rourunisen.tapauth.protocol.ProtobufParser.parseAuthRequest(wrapperMessage)
-                } catch (e: Exception) {
+                    parseAndVerifyAuthRequest(
+                        wrapperMessage,
+                        device.publicKey,
+                        device.protocolVersion,
+                        device.signatureAlgorithm,
+                    )
+                } catch (e: TapauthException.Security) {
+                    Log.w(
+                        TAG,
+                        "Signature verification failed for device ${device.deviceId}, rejecting request",
+                    )
+                    return
+                } catch (e: TapauthException.Io) {
                     Log.e(TAG, "Failed to parse AuthenticationRequest", e)
                     return
                 }
 
+            // `username` and `hostname` are the caller's own strings — Rust caps the username's
+            // length but sanitizes neither — and `allowedUsers` took its entries from a pairing
+            // provisioning's `username`, so all three go through [scrubLogValue]: an unwrapped one
+            // could carry a newline and forge an extra logcat line.
             Log.d(
                 TAG,
-                "Parsed auth request: username=${authRequest.username}, hostname=${authRequest.hostname}",
+                "Parsed auth request: username=${scrubLogValue(authRequest.username)}, hostname=${scrubLogValue(authRequest.hostname)}",
             )
 
             // CHECK: Verify this pairing is allowed to authenticate this user
             if (!device.isUserAllowed(authRequest.username)) {
-                Log.w(TAG, "Pairing not authorized for user: ${authRequest.username}")
-                Log.w(TAG, "  Device: ${device.displayName}")
-                Log.w(TAG, "  Allowed users: ${device.allowedUsers}")
+                Log.w(
+                    TAG,
+                    "Pairing not authorized for user: ${scrubLogValue(authRequest.username)}",
+                )
+                Log.w(TAG, "  Device: ${scrubLogValue(device.displayName)}")
+                Log.w(
+                    TAG,
+                    "  Allowed users: ${scrubLogValue(device.allowedUsers.joinToString())}",
+                )
                 // Silently reject - don't notify user to avoid information leakage about valid
                 // usernames
                 return
             }
 
-            Log.d(TAG, "Pairing authorized for user: ${authRequest.username}")
+            Log.d(TAG, "Pairing authorized for user: ${scrubLogValue(authRequest.username)}")
 
-            // Decode Base64 strings to ByteArrays
-            val challengeBytes =
-                android.util.Base64.decode(authRequest.challenge, android.util.Base64.NO_WRAP)
-            val signatureBytes =
-                android.util.Base64.decode(authRequest.signature, android.util.Base64.NO_WRAP)
+            // The verified parser hands back the raw challenge bytes; there is no Base64 layer on
+            // the v2 wire format.
+            val challengeBytes = authRequest.challenge
 
             // Transport lock - ensure only one channel handles this request
             if (
@@ -825,38 +874,10 @@ class AuthenticationService : Service() {
                 return
             }
 
-            // Verify signature
-            // Reconstruct the message with signature field empty
-            val messageForVerification =
-                try {
-                    dev.rourunisen.tapauth.crypto.serializeAuthRequestForVerification(
-                        challengeBytes,
-                        authRequest.username,
-                        authRequest.hostname,
-                        authRequest.timestampUnixSeconds,
-                        authRequest.signatureAlgorithm,
-                    )
-                } catch (e: Exception) {
-                    Log.e(TAG, "Failed to serialize request for verification", e)
-                    return
-                }
-
-            val isValid =
-                dev.rourunisen.tapauth.crypto.verifySignature(
-                    device.publicKey,
-                    messageForVerification,
-                    signatureBytes,
-                )
-
-            if (!isValid) {
-                Log.w(
-                    TAG,
-                    "Signature verification failed for device ${device.deviceId}, rejecting request",
-                )
-                return
-            }
-
-            Log.d(TAG, "Signature verified for device: ${device.displayName} (${device.deviceId})")
+            Log.d(
+                TAG,
+                "Signature verified for device: ${scrubLogValue(device.displayName)} (${device.deviceId})",
+            )
 
             // Step 5: Request biometric authentication via AuthRequestManager
             val authRequestManager = AuthRequestManager.getInstance()
@@ -869,9 +890,13 @@ class AuthenticationService : Service() {
                 challenge = challengeBytes,
                 timestamp = authRequest.timestampUnixSeconds * 1000,
                 transportType = dev.rourunisen.tapauth.data.TransportType.UDP,
-            ) { approved, signedChallenge, explicitDenial ->
+                pamService = authRequest.pamService,
+                processName = authRequest.processName,
+                commandPreview = authRequest.commandPreview,
+                ttyPresent = authRequest.ttyPresent,
+            ) { approved, challenge, explicitDenial ->
                 // Step 6: Create and send authentication grant
-                if (approved && signedChallenge != null) {
+                if (approved && challenge != null) {
                     Log.d(TAG, "Auth request approved, creating encrypted grant")
                     try {
                         // Get server private key for signing
@@ -882,19 +907,16 @@ class AuthenticationService : Service() {
                             "Signing grant with server public key (trunc): ${publicKey.take(8).joinToString("") { "%02x".format(it) }}…",
                         )
 
-                        // Create WrapperMessage containing AuthenticationGrant (now properly
-                        // signed)
-                        val grantWrapperMessage =
-                            dev.rourunisen.tapauth.crypto.createGrantWrapperMessage(
-                                signedChallenge,
-                                privateKey,
-                            )
-
-                        // Create proper EncryptedPacket per specification
+                        // Rust signs the grant's WrapperMessage and encrypts it into the finished
+                        // EncryptedPacket in one step, using the algorithms this pairing
+                        // negotiated (the AAD binds the algorithm and the temporal identifier).
                         val encryptedPacketBytes =
-                            dev.rourunisen.tapauth.crypto.createEncryptedPacket(
+                            createGrantWrapperMessage(
+                                challenge,
+                                privateKey,
                                 device.csk,
-                                grantWrapperMessage,
+                                device.symmetricAlgorithm,
+                                device.hashAlgorithm,
                             )
 
                         // Send initial response
@@ -941,18 +963,16 @@ class AuthenticationService : Service() {
                         // Get server private key for signing
                         val privateKey = keypairRepository.getPrivateKey()
 
-                        // Create WrapperMessage containing AuthenticationDenial
-                        val denialWrapperMessage =
-                            dev.rourunisen.tapauth.crypto.createDenialWrapperMessage(
-                                challengeBytes,
-                                privateKey,
-                            )
-
-                        // Create proper EncryptedPacket per specification
+                        // Rust signs the denial's WrapperMessage and encrypts it into the finished
+                        // EncryptedPacket, bound to the challenge and to the negotiated algorithms.
                         val encryptedPacketBytes =
-                            dev.rourunisen.tapauth.crypto.createEncryptedPacket(
+                            createDenialWrapperMessage(
+                                challengeBytes,
+                                "Denied on device",
+                                privateKey,
                                 device.csk,
-                                denialWrapperMessage,
+                                device.symmetricAlgorithm,
+                                device.hashAlgorithm,
                             )
 
                         // Send initial denial response
