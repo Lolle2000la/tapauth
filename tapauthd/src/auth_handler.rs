@@ -1656,7 +1656,18 @@ impl AuthSession {
         let csk_meta = run.csk_meta;
         let challenge = run.challenge;
         let allowed_servers = run.allowed_servers.clone();
+        let (linger_guard, mut preempt_rx) = if transport.holds_exclusive_slot() {
+            let (guard, rx) = crate::transport::register_confirmation_linger();
+            (Some(guard), Some(rx))
+        } else {
+            (None, None)
+        };
         tokio::spawn(async move {
+            // Stop discovery (BLE advertising) immediately so a subsequent
+            // authentication attempt cannot race against a stale advertisement,
+            // while keeping the existing GATT/UDP path open for confirmations.
+            transport.stop_discovery().await;
+
             let encrypt_confirmation = || {
                 create_encrypted_packet_with_csk_nonce(
                     &csk,
@@ -1669,7 +1680,7 @@ impl AuthSession {
             // Best-effort: up to 3 initial sends within ~350ms, then wait within
             // `CONFIRMATION_LIFETIME` for any retransmitted `AuthGrant`/`AuthDenial`
             // (in case all 3 initial confirmations were lost) and resend up to
-            // `MAX_EXTRA_CONFIRMATION_RESENDS` times.
+            // `MAX_EXTRA_CONFIRMATION_RESENDS` times unless preempted by a new session.
             let _ = tokio::time::timeout_at(deadline, async {
                 if let Ok(pkt) = encrypt_confirmation() {
                     let _ = transport.send_confirmation(&pkt, &csk_meta).await;
@@ -1696,7 +1707,20 @@ impl AuthSession {
                     if remaining.is_zero() {
                         break;
                     }
-                    match transport.receive_response(remaining, &csk_meta).await {
+                    let recv = match preempt_rx.as_mut() {
+                        Some(rx) => {
+                            if rx.try_recv().is_ok() {
+                                break;
+                            }
+                            tokio::select! {
+                                biased;
+                                _ = rx => break,
+                                res = transport.receive_response(remaining, &csk_meta) => res,
+                            }
+                        }
+                        None => transport.receive_response(remaining, &csk_meta).await,
+                    };
+                    match recv {
                         Ok(ReceiveResult::Response(response_packet, _)) => {
                             let Ok(wrapper) = decrypt_encrypted_packet_with_csk_nonce(
                                 &csk,
@@ -1724,6 +1748,7 @@ impl AuthSession {
             })
             .await;
             let _ = transport.finalize().await;
+            drop(linger_guard);
         });
     }
 }
@@ -3468,5 +3493,83 @@ pub(crate) mod tests {
         assert!(matches!(res, Err(AuthHandlerError::Denied)));
         assert_eq!(*ble.events.lock().await, vec!["send_cancel", "finalize"]);
         assert!(udp.events.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn confirmation_task_stops_discovery_and_yields_on_preemption() {
+        struct PreemptibleTransport {
+            stopped_discovery: AtomicUsize,
+            confirmations: AtomicUsize,
+            finalized: AtomicUsize,
+            done: Arc<tokio::sync::Notify>,
+        }
+        impl Transport for PreemptibleTransport {
+            async fn send_request(
+                &self,
+                _packet: &EncryptedPacket,
+            ) -> Result<(), AuthHandlerError> {
+                Ok(())
+            }
+            async fn receive_response(
+                &self,
+                timeout: Duration,
+                _csk_meta: &CskMetadata,
+            ) -> Result<ReceiveResult, AuthHandlerError> {
+                tokio::time::sleep(timeout).await;
+                Ok(ReceiveResult::Timeout)
+            }
+            async fn send_confirmation(
+                &self,
+                _packet: &EncryptedPacket,
+                _csk_meta: &CskMetadata,
+            ) -> Result<(), AuthHandlerError> {
+                self.confirmations.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+            async fn send_cancel(&self, _packet: &EncryptedPacket) -> Result<(), AuthHandlerError> {
+                Ok(())
+            }
+            async fn stop_discovery(&self) {
+                self.stopped_discovery.fetch_add(1, Ordering::SeqCst);
+            }
+            fn holds_exclusive_slot(&self) -> bool {
+                true
+            }
+            async fn finalize(&self) -> Result<(), AuthHandlerError> {
+                self.finalized.fetch_add(1, Ordering::SeqCst);
+                self.done.notify_one();
+                Ok(())
+            }
+        }
+
+        let done = Arc::new(tokio::sync::Notify::new());
+        let transport = Arc::new(PreemptibleTransport {
+            stopped_discovery: AtomicUsize::new(0),
+            confirmations: AtomicUsize::new(0),
+            finalized: AtomicUsize::new(0),
+            done: done.clone(),
+        });
+        let run = AuthRunParams {
+            keypair: Ed25519KeyPair::generate().unwrap(),
+            csk: ClientSymmetricKey::generate().unwrap(),
+            csk_meta: CskMetadata::default(),
+            challenge: [0x99u8; 32],
+            username: "alice".to_string(),
+            allowed_servers: Arc::new(Vec::new()),
+        };
+
+        AuthSession::send_confirmation_background(transport.clone(), &run).await;
+        assert!(crate::transport::preempt_confirmation_linger());
+
+        tokio::time::timeout(Duration::from_millis(1500), done.notified())
+            .await
+            .expect("preempted confirmation linger must finalize without waiting full 3s");
+
+        assert_eq!(transport.stopped_discovery.load(Ordering::SeqCst), 1);
+        assert_eq!(transport.confirmations.load(Ordering::SeqCst), 3);
+        assert_eq!(transport.finalized.load(Ordering::SeqCst), 1);
+        // Yield once so `drop(linger_guard)` right after `finalize()` completes.
+        tokio::task::yield_now().await;
+        assert!(!crate::transport::preempt_confirmation_linger());
     }
 }

@@ -251,6 +251,15 @@ fn gatt_owner() -> &'static Arc<tokio::sync::Mutex<()>> {
     OWNER.get_or_init(|| Arc::new(tokio::sync::Mutex::new(())))
 }
 
+fn ble_busy_error(mode: GattMode) -> AuthError {
+    AuthError::BleError(format!(
+        "BLE is busy: another GATT application already publishes {}, so this {} \
+         registration would be shadowed by Android's attribute lookup",
+        SERVICE_UUID,
+        mode.label()
+    ))
+}
+
 /// Claim the `SERVICE_UUID` registration slot for `mode`.
 ///
 /// Fails with a `BleError` naming the current owner instead of registering a
@@ -260,12 +269,34 @@ fn gatt_owner() -> &'static Arc<tokio::sync::Mutex<()>> {
 fn try_acquire_gatt_owner(mode: GattMode) -> Result<tokio::sync::OwnedMutexGuard<()>, AuthError> {
     match Arc::clone(gatt_owner()).try_lock_owned() {
         Ok(guard) => Ok(guard),
-        Err(_) => Err(AuthError::BleError(format!(
-            "BLE is busy: another GATT application already publishes {}, so this {} \
-             registration would be shadowed by Android's attribute lookup",
-            SERVICE_UUID,
-            mode.label()
-        ))),
+        Err(_) => Err(ble_busy_error(mode)),
+    }
+}
+
+/// Acquire `gatt_owner`, preempting any post-verdict confirmation linger first.
+///
+/// If a genuinely active authentication or pairing session holds the slot,
+/// fails immediately with `BLE is busy`; if only a concluded session's
+/// confirmation linger holds it, preempts the linger and waits up to 2 s for
+/// its teardown to release the permit.
+async fn acquire_gatt_owner(mode: GattMode) -> Result<tokio::sync::OwnedMutexGuard<()>, AuthError> {
+    match try_acquire_gatt_owner(mode) {
+        Ok(guard) => Ok(guard),
+        Err(err) => {
+            if !crate::transport::preempt_confirmation_linger() {
+                return Err(err);
+            }
+            tracing::debug!(
+                "Preempted post-verdict BLE confirmation linger for incoming {} session",
+                mode.label()
+            );
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                Arc::clone(gatt_owner()).lock_owned(),
+            )
+            .await
+            .map_err(|_| ble_busy_error(mode))
+        }
     }
 }
 
@@ -523,7 +554,7 @@ impl BleTransport {
         // Take the process-wide slot *before* touching BlueZ: a second live
         // application would be shadowed, and the mode that loses would silently
         // drop every write.
-        let owner = try_acquire_gatt_owner(mode)?;
+        let owner = acquire_gatt_owner(mode).await?;
 
         let service_uuid = parse_uuid(SERVICE_UUID)?;
         let client_cmd_uuid = parse_uuid(CLIENT_COMMAND_CHAR_UUID)?;
@@ -907,22 +938,48 @@ impl BleTransport {
         gatt_handle: Arc<tokio::sync::Mutex<Option<GattRegistration>>>,
         connected_devices: Arc<tokio::sync::Mutex<HashMap<bluer::Address, bluer::Device>>>,
     ) -> Result<(), AuthError> {
-        // Step 1 - Disconnect all connected BLE devices
-        let mut disconnected_count = 0;
-        let mut devices_to_disconnect = connected_devices.lock().await;
+        // Step 1 - Stop advertising first so no new peer reconnects while disconnecting.
+        if adv_handle.lock().await.take().is_some() {
+            tracing::trace!("BLE advertising stopped.");
+        } else {
+            tracing::trace!("BLE advertising was not active or already stopped.");
+        }
 
-        let adapter_clone = adapter.clone();
+        // Step 2 - Disconnect all connected BLE devices (bounded per device so a
+        // stalled BlueZ D-Bus call cannot pin `gatt_owner` across sessions).
+        let addrs: Vec<bluer::Address> = {
+            let mut devices_to_disconnect = connected_devices.lock().await;
+            let addrs: Vec<bluer::Address> = devices_to_disconnect.keys().copied().collect();
+            devices_to_disconnect.clear();
+            addrs
+        };
 
-        for addr in devices_to_disconnect.keys() {
+        let mut disconnected_count = 0usize;
+        for addr in &addrs {
             tracing::debug!("Attempting to explicitly disconnect device {}", addr);
 
-            match adapter_clone.device(*addr) {
+            match adapter.device(*addr) {
                 Ok(device) => {
-                    if let Err(e) = device.disconnect().await {
-                        tracing::warn!("Failed to explicitly disconnect device {}: {}", addr, e);
-                    } else {
-                        tracing::info!("Successfully disconnected device {}", addr);
-                        disconnected_count += 1;
+                    match tokio::time::timeout(Duration::from_millis(500), device.disconnect())
+                        .await
+                    {
+                        Ok(Ok(())) => {
+                            tracing::info!("Successfully disconnected device {}", addr);
+                            disconnected_count += 1;
+                        }
+                        Ok(Err(e)) => {
+                            tracing::warn!(
+                                "Failed to explicitly disconnect device {}: {}",
+                                addr,
+                                e
+                            );
+                        }
+                        Err(_) => {
+                            tracing::warn!(
+                                "Timed out after 500ms disconnecting BLE device {}",
+                                addr
+                            );
+                        }
                     }
                 }
                 Err(e) => {
@@ -931,30 +988,18 @@ impl BleTransport {
             }
         }
 
-        // Clear tracked devices to avoid retaining stale references
-        let tracked = devices_to_disconnect.len();
-        devices_to_disconnect.clear();
-        drop(devices_to_disconnect);
-
         if disconnected_count > 0 {
             tracing::debug!("Disconnected {} BLE device(s).", disconnected_count);
-        } else if tracked > 0 {
+        } else if !addrs.is_empty() {
             tracing::warn!(
                 "Failed to disconnect any of the {} connected BLE device(s).",
-                tracked
+                addrs.len()
             );
         } else {
             tracing::trace!("No connected BLE devices to disconnect.");
         }
 
-        // Step 2 - Stop advertising to prevent new connections
-        if adv_handle.lock().await.take().is_some() {
-            tracing::trace!("BLE advertising stopped.");
-        } else {
-            tracing::trace!("BLE advertising was not active or already stopped.");
-        }
-
-        // Step 3 - Unregister GATT server to remove services
+        // Step 3 - Unregister GATT server to remove services and release `gatt_owner`.
         if gatt_handle.lock().await.take().is_some() {
             tracing::trace!("BLE GATT server unregistered.");
         } else {
@@ -1188,6 +1233,16 @@ impl Transport for BleTransport {
         Ok(())
     }
 
+    async fn stop_discovery(&self) {
+        if self.adv_handle.lock().await.take().is_some() {
+            tracing::debug!("BLE advertising stopped after concluding response");
+        }
+    }
+
+    fn holds_exclusive_slot(&self) -> bool {
+        true
+    }
+
     async fn finalize(&self) -> Result<(), AuthError> {
         // Run or await idempotent cleanup inline (with a bounded timeout) so the
         // GATT registration and its process-wide owner permit are released before
@@ -1208,7 +1263,13 @@ impl Transport for BleTransport {
         {
             Ok(Err(e)) => tracing::warn!("BLE finalize shutdown failed: {}", e),
             Ok(Ok(())) => tracing::trace!("BLE finalize shutdown completed"),
-            Err(_) => tracing::warn!("BLE finalize shutdown timed out after 2s"),
+            Err(_) => {
+                tracing::warn!(
+                    "BLE finalize shutdown timed out after 2s; dropping GATT/adv handles"
+                );
+                let _ = self.adv_handle.lock().await.take();
+                let _ = self.gatt_handle.lock().await.take();
+            }
         }
         Ok(())
     }
@@ -1356,17 +1417,10 @@ mod tests {
     /// defect. Holding this for the whole test makes the module deterministic
     /// under `--test-threads=N` without weakening any assertion; it is not part of
     /// the production path.
-    static GATT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    static GATT_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-    /// Take [`GATT_TEST_LOCK`], tolerating a poisoned lock.
-    ///
-    /// Poisoning only means an earlier BLE test panicked; the global slot itself
-    /// is a `tokio::sync::Mutex` that carries no invariant a panic could break,
-    /// so reusing the guard reports the real failure instead of a spurious one.
-    fn serialised() -> std::sync::MutexGuard<'static, ()> {
-        GATT_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    async fn serialised() -> tokio::sync::MutexGuard<'static, ()> {
+        GATT_TEST_LOCK.lock().await
     }
 
     /// Two modes must never both hold the `SERVICE_UUID` registration slot: the
@@ -1377,9 +1431,9 @@ mod tests {
     /// `Application` for the same service. Android's `getService()` would resolve
     /// to one of them, so a pairing phone's `PAIRING_CHAR_UUID` writes would land
     /// in an authentication registration and be dropped by its handler.
-    #[test]
-    fn only_one_mode_may_publish_the_service_uuid() {
-        let _serial = serialised();
+    #[tokio::test]
+    async fn only_one_mode_may_publish_the_service_uuid() {
+        let _serial = serialised().await;
         let pairing = try_acquire_gatt_owner(GattMode::Pairing).expect("first owner");
         // A registered `Application` is modelled by holding the permit, which is
         // exactly what `GattRegistration` keeps alive.
@@ -1405,14 +1459,33 @@ mod tests {
 
     /// The permit must be reusable after every acquire/release cycle, not consumed
     /// by the first session: the daemon pairs, authenticates and pairs again.
-    #[test]
-    fn the_gatt_slot_is_reusable_across_sessions() {
-        let _serial = serialised();
+    #[tokio::test]
+    async fn the_gatt_slot_is_reusable_across_sessions() {
+        let _serial = serialised().await;
         for _ in 0..3 {
             let guard = try_acquire_gatt_owner(GattMode::Pairing).expect("slot free");
             assert!(try_acquire_gatt_owner(GattMode::Pairing).is_err());
             drop(guard);
         }
+    }
+
+    #[tokio::test]
+    async fn acquire_gatt_owner_waits_for_preempted_confirmation_linger() {
+        let _serial = serialised().await;
+        let holder = try_acquire_gatt_owner(GattMode::Authentication).expect("slot free");
+        let (linger_guard, preempt_rx) = crate::transport::register_confirmation_linger();
+
+        tokio::spawn(async move {
+            let _ = preempt_rx.await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            drop(holder);
+            drop(linger_guard);
+        });
+
+        let reacquired = acquire_gatt_owner(GattMode::Authentication)
+            .await
+            .expect("incoming BLE session must preempt confirmation linger and acquire slot");
+        drop(reacquired);
     }
 
     #[test]
@@ -1456,52 +1529,46 @@ mod tests {
         assert_eq!(gate.record_drop(t0 + BLE_DROP_LOG_WINDOW), Some(59));
     }
 
-    #[test]
-    fn finalize_releases_gatt_permit_even_after_send_cancel() {
-        let _serial = serialised();
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .build()
-            .unwrap();
-        rt.block_on(async {
-            let permit = try_acquire_gatt_owner(GattMode::Authentication).expect("slot free");
-            let held_permit = Arc::new(tokio::sync::Mutex::new(Some(permit)));
-            let shutdown_lock = Arc::new(tokio::sync::Mutex::new(()));
+    #[tokio::test]
+    async fn finalize_releases_gatt_permit_even_after_send_cancel() {
+        let _serial = serialised().await;
+        let permit = try_acquire_gatt_owner(GattMode::Authentication).expect("slot free");
+        let held_permit = Arc::new(tokio::sync::Mutex::new(Some(permit)));
+        let shutdown_lock = Arc::new(tokio::sync::Mutex::new(()));
 
-            // Simulate send_cancel having scheduled delayed cleanup.
-            let delayed_permit = held_permit.clone();
-            let delayed_lock = shutdown_lock.clone();
-            let delayed_task = tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                let _ = run_serialized_shutdown(&delayed_lock, || async {
-                    let _ = delayed_permit.lock().await.take();
-                    Ok(())
-                })
-                .await;
-            });
-
-            // finalize() runs before the delayed task wakes up and must still release
-            // the permit inline via run_serialized_shutdown.
-            let finalize_permit = held_permit.clone();
-            tokio::time::timeout(
-                Duration::from_secs(2),
-                run_serialized_shutdown(&shutdown_lock, || async {
-                    let _ = finalize_permit.lock().await.take();
-                    Ok(())
-                }),
-            )
-            .await
-            .expect("finalize must not time out")
-            .expect("finalize shutdown must succeed");
-
-            // The next auth attempt can acquire the GATT permit immediately.
-            let next_permit = try_acquire_gatt_owner(GattMode::Authentication)
-                .expect("GATT permit must be released before finalize returns");
-            // Wait for the delayed task to finish idempotently and confirm it does not
-            // disturb the newly acquired permit.
-            delayed_task.await.unwrap();
-            assert!(try_acquire_gatt_owner(GattMode::Authentication).is_err());
-            drop(next_permit);
+        // Simulate send_cancel having scheduled delayed cleanup.
+        let delayed_permit = held_permit.clone();
+        let delayed_lock = shutdown_lock.clone();
+        let delayed_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let _ = run_serialized_shutdown(&delayed_lock, || async {
+                let _ = delayed_permit.lock().await.take();
+                Ok(())
+            })
+            .await;
         });
+
+        // finalize() runs before the delayed task wakes up and must still release
+        // the permit inline via run_serialized_shutdown.
+        let finalize_permit = held_permit.clone();
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            run_serialized_shutdown(&shutdown_lock, || async {
+                let _ = finalize_permit.lock().await.take();
+                Ok(())
+            }),
+        )
+        .await
+        .expect("finalize must not time out")
+        .expect("finalize shutdown must succeed");
+
+        // The next auth attempt can acquire the GATT permit immediately.
+        let next_permit = try_acquire_gatt_owner(GattMode::Authentication)
+            .expect("GATT permit must be released before finalize returns");
+        // Wait for the delayed task to finish idempotently and confirm it does not
+        // disturb the newly acquired permit.
+        delayed_task.await.unwrap();
+        assert!(try_acquire_gatt_owner(GattMode::Authentication).is_err());
+        drop(next_permit);
     }
 }

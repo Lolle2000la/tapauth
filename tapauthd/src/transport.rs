@@ -118,6 +118,19 @@ pub trait Transport: Send + Sync {
         packet: &EncryptedPacket,
     ) -> impl Future<Output = Result<(), AuthError>> + Send;
 
+    /// Stop advertising/discovering once a session has concluded while keeping any
+    /// established link alive for confirmation delivery.
+    fn stop_discovery(&self) -> impl Future<Output = ()> + Send {
+        async {}
+    }
+
+    /// Whether this transport holds a process-wide exclusive slot (such as BLE's
+    /// `gatt_owner`) whose post-verdict confirmation linger should yield if a new
+    /// session arrives.
+    fn holds_exclusive_slot(&self) -> bool {
+        false
+    }
+
     /// Finalize and tear down any transport-specific state
     ///
     /// Default is a no-op. Transports with long-lived connections (e.g., BLE)
@@ -125,4 +138,70 @@ pub trait Transport: Send + Sync {
     fn finalize(&self) -> impl Future<Output = Result<(), AuthError>> + Send {
         async { Ok(()) }
     }
+}
+
+struct LingerEntry {
+    id: u64,
+    preempt: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+static CONFIRMATION_LINGER: std::sync::OnceLock<std::sync::Mutex<Option<LingerEntry>>> =
+    std::sync::OnceLock::new();
+static NEXT_LINGER_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn confirmation_linger_slot() -> &'static std::sync::Mutex<Option<LingerEntry>> {
+    CONFIRMATION_LINGER.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+/// RAII registration for a confirmation task holding an exclusive transport
+/// slot (BLE `gatt_owner`) after concluding a session.
+pub(crate) struct ConfirmationLingerGuard {
+    id: u64,
+}
+
+impl Drop for ConfirmationLingerGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = confirmation_linger_slot().lock() {
+            if matches!(guard.as_ref(), Some(entry) if entry.id == self.id) {
+                *guard = None;
+            }
+        }
+    }
+}
+
+/// Register a confirmation linger so an incoming session needing the exclusive
+/// BLE GATT slot can preempt the post-burst wait instead of failing with `BLE is busy`.
+pub(crate) fn register_confirmation_linger(
+) -> (ConfirmationLingerGuard, tokio::sync::oneshot::Receiver<()>) {
+    let id = NEXT_LINGER_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    if let Ok(mut guard) = confirmation_linger_slot().lock() {
+        if let Some(mut prev) = guard.take() {
+            if let Some(prev_tx) = prev.preempt.take() {
+                let _ = prev_tx.send(());
+            }
+        }
+        *guard = Some(LingerEntry {
+            id,
+            preempt: Some(tx),
+        });
+    }
+    (ConfirmationLingerGuard { id }, rx)
+}
+
+/// Signal any active post-verdict confirmation linger to finish teardown early.
+///
+/// Returns `true` if a confirmation linger is currently active (including while
+/// its `finalize()` is still running), or `false` if no confirmation task holds
+/// the slot.
+pub(crate) fn preempt_confirmation_linger() -> bool {
+    if let Ok(mut guard) = confirmation_linger_slot().lock() {
+        if let Some(entry) = guard.as_mut() {
+            if let Some(tx) = entry.preempt.take() {
+                let _ = tx.send(());
+            }
+            return true;
+        }
+    }
+    false
 }
