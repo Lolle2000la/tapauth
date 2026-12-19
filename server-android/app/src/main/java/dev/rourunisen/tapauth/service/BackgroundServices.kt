@@ -19,6 +19,7 @@ internal object BackgroundServices {
         sync(
             udpEnabled = config.udpEnabled,
             bleEnabled = config.bleEnabled,
+            localNetworkGranted = LocalNetworkPermission.isGranted(context),
             startUdp = { AuthenticationService.start(context) },
             stopUdp = { AuthenticationService.stop(context) },
             startBle = {
@@ -38,16 +39,24 @@ internal object BackgroundServices {
     internal fun sync(
         udpEnabled: Boolean,
         bleEnabled: Boolean,
+        localNetworkGranted: Boolean = true,
         startUdp: () -> Unit,
         stopUdp: () -> Unit,
         startBle: () -> Unit,
         stopBle: () -> Unit,
     ) {
-        if (udpEnabled) {
+        if (udpEnabled && localNetworkGranted) {
             Log.d(TAG, "UDP transport enabled; starting AuthenticationService")
             startUdp()
         } else {
-            Log.d(TAG, "UDP transport disabled; ensuring AuthenticationService is stopped")
+            if (udpEnabled) {
+                Log.w(
+                    TAG,
+                    "UDP transport enabled but ACCESS_LOCAL_NETWORK is not granted; keeping AuthenticationService stopped",
+                )
+            } else {
+                Log.d(TAG, "UDP transport disabled; ensuring AuthenticationService is stopped")
+            }
             stopUdp()
         }
 

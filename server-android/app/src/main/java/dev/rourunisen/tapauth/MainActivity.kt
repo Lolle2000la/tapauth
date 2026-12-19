@@ -73,6 +73,7 @@ class MainActivity : FragmentActivity() {
     internal val locationGranted = mutableStateOf(false)
     internal val backgroundLocationGranted = mutableStateOf(false)
     internal val notificationGranted = mutableStateOf(false)
+    internal val localNetworkGranted = mutableStateOf(false)
 
     // One-shot `tapauth://pair?...` deeplink handed to the Compose navigation, then cleared.
     internal val pendingPairingUrl = mutableStateOf<PairingUrl?>(null)
@@ -85,6 +86,7 @@ class MainActivity : FragmentActivity() {
         private const val REQUEST_LOCATION = 3
         private const val REQUEST_NOTIFICATION = 4
         private const val REQUEST_BACKGROUND_LOCATION = 5
+        private const val REQUEST_LOCAL_NETWORK = 6
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -387,6 +389,20 @@ class MainActivity : FragmentActivity() {
             } else {
                 true // Not needed on older versions
             }
+
+        // Check local network access (Android 17+)
+        localNetworkGranted.value =
+            dev.rourunisen.tapauth.service.LocalNetworkPermission.isGranted(this)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        val hadLocalNetwork = localNetworkGranted.value
+        checkAllPermissions()
+        if (!hadLocalNetwork && localNetworkGranted.value) {
+            dev.rourunisen.tapauth.service.AuthenticationService.stop(this)
+            dev.rourunisen.tapauth.service.BackgroundServices.sync(this)
+        }
     }
 
     fun requestCamera() {
@@ -461,6 +477,18 @@ class MainActivity : FragmentActivity() {
         }
     }
 
+    fun requestLocalNetwork() {
+        if (dev.rourunisen.tapauth.service.LocalNetworkPermission.isRequired()) {
+            requestPermissions(
+                arrayOf(Manifest.permission.ACCESS_LOCAL_NETWORK),
+                REQUEST_LOCAL_NETWORK,
+            )
+        } else {
+            localNetworkGranted.value = true
+            checkAllPermissions()
+        }
+    }
+
     override fun onRequestPermissionsResult(
         requestCode: Int,
         permissions: Array<out String>,
@@ -502,6 +530,24 @@ class MainActivity : FragmentActivity() {
                     }
                 }
             }
+            REQUEST_LOCAL_NETWORK -> {
+                localNetworkGranted.value =
+                    grantResults.isNotEmpty() &&
+                        grantResults[0] == PackageManager.PERMISSION_GRANTED
+
+                if (localNetworkGranted.value) {
+                    try {
+                        dev.rourunisen.tapauth.service.AuthenticationService.stop(this)
+                        dev.rourunisen.tapauth.service.BackgroundServices.sync(this)
+                        Log.i(
+                            TAG,
+                            "Restarted services after ACCESS_LOCAL_NETWORK permission granted",
+                        )
+                    } catch (e: Exception) {
+                        Log.e(TAG, "Failed to restart services: ${e.message}")
+                    }
+                }
+            }
         }
 
         checkAllPermissions()
@@ -511,7 +557,8 @@ class MainActivity : FragmentActivity() {
         return cameraGranted.value &&
             bluetoothGranted.value &&
             locationGranted.value &&
-            notificationGranted.value
+            notificationGranted.value &&
+            localNetworkGranted.value
     }
 
     override fun onDestroy() {
@@ -618,6 +665,7 @@ fun PermissionRequestScreen(activity: MainActivity?) {
     val backgroundLocationGranted by
         activity?.backgroundLocationGranted ?: remember { mutableStateOf(false) }
     val notificationGranted by activity?.notificationGranted ?: remember { mutableStateOf(false) }
+    val localNetworkGranted by activity?.localNetworkGranted ?: remember { mutableStateOf(false) }
 
     Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
         Column(
@@ -690,6 +738,18 @@ fun PermissionRequestScreen(activity: MainActivity?) {
                 isGranted = notificationGranted,
                 onClick = { activity?.requestNotification() },
             )
+
+            // Local Network Permission (Android 17+)
+            if (dev.rourunisen.tapauth.service.LocalNetworkPermission.isRequired()) {
+                Spacer(modifier = Modifier.height(12.dp))
+
+                PermissionButton(
+                    label = "Local Network",
+                    description = "For Wi-Fi / LAN authentication and pairing",
+                    isGranted = localNetworkGranted,
+                    onClick = { activity?.requestLocalNetwork() },
+                )
+            }
         }
     }
 }

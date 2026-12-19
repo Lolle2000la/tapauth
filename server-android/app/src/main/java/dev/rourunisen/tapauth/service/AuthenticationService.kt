@@ -228,6 +228,17 @@ class AuthenticationService : Service() {
     }
 
     private fun startListening() {
+        if (!LocalNetworkPermission.isGranted(this)) {
+            Log.w(
+                TAG,
+                "ACCESS_LOCAL_NETWORK permission not granted on Android 17+; UDP multicast listener cannot receive packets until granted",
+            )
+            try {
+                ServiceStatusManager.setUdpRunning({ applicationContext }, false)
+            } catch (_: Exception) {}
+            stopSelf()
+            return
+        }
         synchronized(multicastLockLock) {
             isRunning = true
             val powerManager = getSystemService(Context.POWER_SERVICE) as? PowerManager
