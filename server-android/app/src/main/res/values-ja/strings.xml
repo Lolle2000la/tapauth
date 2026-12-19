@@ -101,6 +101,9 @@
     <string name="settings_location_steps_title">許可を与える手順：</string>
     <string name="settings_location_steps">1. 下の「設定を開く」をタップ\n2.「権限」をタップ\n3.「位置情報」をタップ\n4.「常に許可」を選択</string>
     <string name="settings_open_settings">設定を開く</string>
+    <string name="settings_local_network_required_title">⚠️ ローカルネットワークの許可が必要です</string>
+    <string name="settings_local_network_required_description">Android 17以降では、ローカルネットワーク権限を許可するまでLANおよびマルチキャスト通信がブロックされます。</string>
+    <string name="settings_grant_permission">権限を許可</string>
     <string name="settings_service_status">サービス状態：</string>
     <string name="settings_udp_last_started">UDPリスナー最終起動: %1$s</string>
     <string name="settings_ble_last_started">BLE GATT最終起動: %1$s</string>

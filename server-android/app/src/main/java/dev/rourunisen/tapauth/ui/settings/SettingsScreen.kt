@@ -55,8 +55,13 @@ fun SettingsScreen(onBack: () -> Unit) {
     // Snackbar for showing error messages to the user
     val snackbarHostState = remember { SnackbarHostState() }
 
-    // Check background location permission status (re-check when screen is visible)
+    // Check permission statuses (re-check when screen is visible)
     var hasBackgroundLocation by remember { mutableStateOf(false) }
+    var hasLocalNetwork by remember {
+        mutableStateOf(
+            dev.rourunisen.tapauth.service.LocalNetworkPermission.isGranted(context),
+        )
+    }
     androidx.compose.runtime.LaunchedEffect(Unit) {
         while (true) {
             hasBackgroundLocation =
@@ -68,6 +73,8 @@ fun SettingsScreen(onBack: () -> Unit) {
                 } else {
                     true
                 }
+            hasLocalNetwork =
+                dev.rourunisen.tapauth.service.LocalNetworkPermission.isGranted(context)
             kotlinx.coroutines.delay(1000) // Check every second
         }
     }
@@ -376,6 +383,72 @@ fun SettingsScreen(onBack: () -> Unit) {
                         )
                         if (bleBusy) {
                             CircularProgressIndicator(modifier = Modifier.size(18.dp))
+                        }
+                    }
+
+                    // Local Network permission warning for UDP (Android 17+)
+                    if (
+                        dev.rourunisen.tapauth.service.LocalNetworkPermission.isRequired() &&
+                            !hasLocalNetwork &&
+                            udpEnabledState
+                    ) {
+                        Card(
+                            modifier = Modifier.fillMaxWidth(),
+                            colors =
+                                CardDefaults.cardColors(
+                                    containerColor = MaterialTheme.colorScheme.errorContainer,
+                                ),
+                        ) {
+                            Column(modifier = Modifier.padding(12.dp)) {
+                                Text(
+                                    stringResource(R.string.settings_local_network_required_title),
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = MaterialTheme.colorScheme.onErrorContainer,
+                                    fontWeight = FontWeight.Bold,
+                                )
+                                Text(
+                                    stringResource(
+                                        R.string.settings_local_network_required_description,
+                                    ),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onErrorContainer,
+                                    modifier = Modifier.padding(vertical = 4.dp),
+                                )
+                                Button(
+                                    onClick = {
+                                        val activity =
+                                            context as? dev.rourunisen.tapauth.MainActivity
+                                        if (activity != null) {
+                                            activity.requestLocalNetwork()
+                                        } else {
+                                            try {
+                                                val intent =
+                                                    Intent(
+                                                            Settings
+                                                                .ACTION_APPLICATION_DETAILS_SETTINGS,
+                                                        )
+                                                        .apply {
+                                                            data =
+                                                                Uri.parse(
+                                                                    "package:${context.packageName}",
+                                                                )
+                                                            flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                                                        }
+                                                context.startActivity(intent)
+                                            } catch (e: Exception) {
+                                                Log.e(
+                                                    "SettingsScreen",
+                                                    "Failed to open settings",
+                                                    e,
+                                                )
+                                            }
+                                        }
+                                    },
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Text(stringResource(R.string.settings_grant_permission))
+                                }
+                            }
                         }
                     }
 

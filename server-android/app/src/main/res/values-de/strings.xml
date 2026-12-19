@@ -101,6 +101,9 @@
     <string name="settings_location_steps_title">Schritte zur Berechtigungserteilung:</string>
     <string name="settings_location_steps">1. Tippen Sie unten auf \'Einstellungen öffnen\'\n2. Tippen Sie auf \'Berechtigungen\'\n3. Tippen Sie auf \'Standort\'\n4. Wählen Sie \'Immer erlauben\'</string>
     <string name="settings_open_settings">Einstellungen öffnen</string>
+    <string name="settings_local_network_required_title">⚠️ Berechtigung für lokales Netzwerk erforderlich</string>
+    <string name="settings_local_network_required_description">Android 17+ blockiert lokalen Netzwerk- und Multicast-Datenverkehr, bis die Berechtigung für lokales Netzwerk erteilt wird.</string>
+    <string name="settings_grant_permission">Berechtigung erteilen</string>
     <string name="settings_service_status">Dienststatus:</string>
     <string name="settings_udp_last_started">UDP-Listener zuletzt gestartet: %1$s</string>
     <string name="settings_ble_last_started">BLE GATT zuletzt gestartet: %1$s</string>
