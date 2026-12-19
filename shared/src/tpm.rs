@@ -12,7 +12,9 @@
 //! - **SHA-384**: Stronger cryptographic binding than SHA-256
 //! - **Non-migratable**: Sealed data cannot be extracted from TPM
 //! - **Machine-bound**: Keys tied to specific TPM hardware
-//! - **No plaintext backup**: Keys only exist in TPM-sealed form
+//! - **No persistent plaintext backup**: Keys only exist in TPM-sealed form at rest
+//!   (transient `0600` temp files used for `tpm2-tools` IPC are RAII-deleted on
+//!   every exit path and swept at daemon startup)
 //!
 //! ## Recovery
 //!
@@ -22,7 +24,32 @@
 
 use crate::crypto::{CryptoError, Ed25519KeyPair};
 use std::io::Write;
-use std::path::Path;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use zeroize::Zeroizing;
+
+/// RAII guard that removes a transient TPM file on every exit path (including errors and panics).
+struct TempFileGuard(PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Best-effort startup sweep for transient TPM temp files left behind by a hard kill.
+pub fn sweep_tpm_temp_files(state_dir: &Path) {
+    for name in ["client_key.tmp_in", "client_key.tmp_out", "client_key.ctx"] {
+        let path = state_dir.join(name);
+        if path.exists() {
+            if let Err(e) = std::fs::remove_file(&path) {
+                tracing::warn!("Failed to sweep leftover TPM temp file {:?}: {}", path, e);
+            } else {
+                tracing::warn!("Swept leftover TPM temp file {:?}", path);
+            }
+        }
+    }
+}
 
 /// Error types for TPM operations
 #[derive(Debug, thiserror::Error)]
@@ -57,33 +84,6 @@ pub fn is_tpm_available() -> bool {
 
 /// Generate an Ed25519 keypair and seal it with TPM
 ///
-/// This creates a wrapping key in the TPM, encrypts the Ed25519 private key with it,
-/// and stores the encrypted key in the specified file.
-///
-/// # Arguments
-///
-/// * `sealed_key_path` - Path where the sealed key will be stored
-/// * `pcr_list` - Comma-separated list of PCR registers (e.g., "7,14" or "0,2,7,14")
-pub fn generate_and_seal_keypair(
-    sealed_key_path: &Path,
-    pcr_list: &str,
-) -> Result<Ed25519KeyPair, TpmKeyError> {
-    if !is_tpm_available() {
-        return Err(TpmKeyError::NotAvailable);
-    }
-
-    // Generate the Ed25519 keypair
-    let keypair = Ed25519KeyPair::generate()?;
-
-    // Get the private key bytes
-    let private_bytes = keypair.signing_key_bytes();
-
-    // Use TPM to seal the private key
-    seal_data_with_tpm(&private_bytes, sealed_key_path, pcr_list)?;
-
-    Ok(keypair)
-}
-
 /// Load an Ed25519 keypair that was sealed with TPM
 ///
 /// This retrieves the encrypted key from disk and uses the TPM to decrypt it.
@@ -103,8 +103,8 @@ pub fn load_sealed_keypair(sealed_key_path: &Path) -> Result<Ed25519KeyPair, Tpm
         return Err(TpmKeyError::InvalidKeyFormat);
     }
 
-    // Reconstruct the keypair from private key bytes
-    let mut key_bytes = [0u8; 32];
+    // Reconstruct the keypair from private key bytes in a zeroizing buffer
+    let mut key_bytes = Zeroizing::new([0u8; 32]);
     key_bytes.copy_from_slice(&private_bytes);
 
     Ok(Ed25519KeyPair::from_signing_key_bytes(&key_bytes)?)
@@ -135,9 +135,15 @@ pub fn seal_data_with_tpm(
     output_path: &Path,
     pcr_list: &str,
 ) -> Result<(), TpmKeyError> {
-    // Create a temporary file for the input data
+    // Create a 0600 temporary file for the input data with RAII cleanup
     let temp_input = output_path.with_extension("tmp_in");
-    let mut file = std::fs::File::create(&temp_input)?;
+    let _input_guard = TempFileGuard(temp_input.clone());
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&temp_input)?;
     file.write_all(data)?;
     drop(file);
 
@@ -168,8 +174,7 @@ pub fn seal_data_with_tpm(
         ])
         .output();
 
-    // Clean up temp input file
-    let _ = std::fs::remove_file(&temp_input);
+    drop(_input_guard);
 
     let output = output
         .map_err(|e| TpmKeyError::OperationFailed(format!("Failed to run tpm2_create: {}", e)))?;
@@ -186,10 +191,19 @@ pub fn seal_data_with_tpm(
 }
 
 /// Unseal data using TPM (decrypt with TPM-bound key)
-///
-/// This is made public so the config module can use it directly
-pub fn unseal_data_with_tpm(sealed_path: &Path) -> Result<Vec<u8>, TpmKeyError> {
+fn unseal_data_with_tpm(sealed_path: &Path) -> Result<Zeroizing<Vec<u8>>, TpmKeyError> {
     let temp_output = sealed_path.with_extension("tmp_out");
+    let ctx_path = temp_output.with_extension("ctx");
+    let _ctx_guard = TempFileGuard(ctx_path.clone());
+    let _out_guard = TempFileGuard(temp_output.clone());
+
+    // Pre-create temp_output as 0600 before tpm2_unseal writes to it.
+    let _ = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&temp_output)?;
 
     // Load the sealed object and unseal it
     let output = std::process::Command::new("tpm2_load")
@@ -207,10 +221,7 @@ pub fn unseal_data_with_tpm(sealed_path: &Path) -> Result<Vec<u8>, TpmKeyError> 
                 .to_str()
                 .ok_or(TpmKeyError::InvalidKeyFormat)?,
             "-c",
-            temp_output
-                .with_extension("ctx")
-                .to_str()
-                .ok_or(TpmKeyError::InvalidKeyFormat)?,
+            ctx_path.to_str().ok_or(TpmKeyError::InvalidKeyFormat)?,
         ])
         .output()
         .map_err(|e| TpmKeyError::OperationFailed(format!("Failed to run tpm2_load: {}", e)))?;
@@ -227,10 +238,7 @@ pub fn unseal_data_with_tpm(sealed_path: &Path) -> Result<Vec<u8>, TpmKeyError> 
     let output = std::process::Command::new("tpm2_unseal")
         .args([
             "-c",
-            temp_output
-                .with_extension("ctx")
-                .to_str()
-                .ok_or(TpmKeyError::InvalidKeyFormat)?,
+            ctx_path.to_str().ok_or(TpmKeyError::InvalidKeyFormat)?,
             "-o",
             temp_output.to_str().ok_or(TpmKeyError::InvalidKeyFormat)?,
         ])
@@ -238,7 +246,6 @@ pub fn unseal_data_with_tpm(sealed_path: &Path) -> Result<Vec<u8>, TpmKeyError> 
         .map_err(|e| TpmKeyError::OperationFailed(format!("Failed to run tpm2_unseal: {}", e)))?;
 
     if !output.status.success() {
-        let _ = std::fs::remove_file(temp_output.with_extension("ctx"));
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(TpmKeyError::OperationFailed(format!(
             "tpm2_unseal failed: {}",
@@ -246,22 +253,10 @@ pub fn unseal_data_with_tpm(sealed_path: &Path) -> Result<Vec<u8>, TpmKeyError> 
         )));
     }
 
-    // Read the unsealed data
-    let data = std::fs::read(&temp_output)?;
-
-    // Clean up temporary files
-    let _ = std::fs::remove_file(&temp_output);
-    let _ = std::fs::remove_file(temp_output.with_extension("ctx"));
+    // Read the unsealed data into a zeroizing buffer
+    let data = Zeroizing::new(std::fs::read(&temp_output)?);
 
     Ok(data)
-}
-
-/// Delete TPM-sealed key files
-pub fn delete_sealed_key(sealed_key_path: &Path) -> Result<(), TpmKeyError> {
-    // Remove the public and private portions
-    let _ = std::fs::remove_file(sealed_key_path.with_extension("pub"));
-    let _ = std::fs::remove_file(sealed_key_path.with_extension("priv"));
-    Ok(())
 }
 
 #[cfg(test)]
@@ -278,5 +273,29 @@ mod tests {
     fn test_tpm_availability() {
         // This will check if tpm2-tools are installed
         let _available = is_tpm_available();
+    }
+
+    #[test]
+    fn temp_file_guard_and_sweep_remove_leftover_files() {
+        let dir = std::env::temp_dir().join(format!("tapauth-tpm-sweep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let guarded = dir.join("guarded.tmp_out");
+        std::fs::write(&guarded, b"secret").unwrap();
+        {
+            let _guard = TempFileGuard(guarded.clone());
+        }
+        assert!(!guarded.exists(), "TempFileGuard must delete on drop");
+
+        for name in ["client_key.tmp_in", "client_key.tmp_out", "client_key.ctx"] {
+            std::fs::write(dir.join(name), b"leftover").unwrap();
+        }
+        sweep_tpm_temp_files(&dir);
+        for name in ["client_key.tmp_in", "client_key.tmp_out", "client_key.ctx"] {
+            assert!(!dir.join(name).exists(), "sweep must remove {name}");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

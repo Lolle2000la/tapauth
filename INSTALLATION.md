@@ -6,6 +6,11 @@ This guide covers the installation and uninstallation of TapAuth using the inter
 
 You can install tapauth via native package repositories to receive automatic updates verified by your system's package manager.
 
+> **Note:** Distribution packages create the `tapauthd-clients` group via `systemd-sysusers`, but do not add your login user to it automatically. To run `tapauth-config` or unprivileged desktop screen lockers, add your user and log out/in:
+> ```bash
+> sudo usermod -aG tapauthd-clients "$USER"
+> ```
+
 ### 1. Fedora Linux
 Packages are built and tracked using Fedora COPR.
 ```bash
@@ -73,6 +78,13 @@ A custom, unified F-Droid repository delivers the TapAuth Android companion app 
 5. Search for **TapAuth** and install.
 
 Updates and pre-release testing tracks are delivered automatically through this same repository endpoint. If you wish to receive alpha or beta builds, ensure "Show unstable versions" is toggled on within your F-Droid client app settings.
+
+## Upgrading from Protocol v1 (v0.12.x and earlier)
+
+Protocol v2 is a **clean break** with no runtime fallback to Protocol v1:
+- Both `tapauthd` and the Android app refuse v1 frames and v1 pairings.
+- Persisted pairing records loaded from v0.12.x (or early pre-release v2 builds that did not record `protocol_version`) default to `protocol_version = 1` and cannot be used to authenticate.
+- After upgrading both the desktop package and the Android app, **remove the old pairing and re-pair your device** via `tapauth-config`.
 
 ## Supported Distributions
 
@@ -573,7 +585,7 @@ If you encounter issues:
 ### Socket access policy
 
 The IPC socket `/run/tapauthd/tapauthd.sock` is created as `root:tapauthd-clients` with mode `0660`.
-- The installer creates the group `tapauthd-clients` and automatically adds the installing user to it.
+- `install.sh` creates the group `tapauthd-clients` and automatically adds the invoking user to it; distribution packages create the group only, so package users must run `sudo usermod -aG tapauthd-clients "$USER"` themselves.
 - A logout/login cycle is required for the new group membership to take effect.
 - If you need to grant access to additional users, add them manually:
   ```bash

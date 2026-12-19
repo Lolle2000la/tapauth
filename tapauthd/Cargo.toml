@@ -1,6 +1,6 @@
 [package]
 name = "tapauthd"
-version = "0.1.0"
+version.workspace = true
 edition = "2021"
 
 [dependencies]
@@ -24,11 +24,10 @@ getrandom = { workspace = true }
 nix = { workspace = true, features = ["user", "socket"] }
 socket2 = { workspace = true }
 hex = { workspace = true }
+sha2 = "0.11"
 zbus = { workspace = true }
-serde_json = { workspace = true }
 chrono = { workspace = true, features = ["serde"] }
 local-ip-address = { workspace = true }
-whoami = { workspace = true }
 
 # BLE support
 bluer = { version = "0.17", features = ["bluetoothd"], optional = true }
@@ -57,7 +56,7 @@ dev-polkit-bypass = []
 # dev-firewall-bypass: continue pairing when the firewall port cannot be opened
 # (containers/user-namespaces without usable iptables). Production builds must
 # NOT enable it: a firewall failure then aborts pairing instead of leaving the
-# ephemeral pairing TCP listener reachable without a rule.
+# ephemeral pairing UDP socket reachable without a rule.
 dev-firewall-bypass = []
 # dev-socket-override: honour TAPAUTHD_SOCK in the tapauth-ipc-cli admin tool
 # (redirects it to a sandbox socket). Mirrors the same-named feature on

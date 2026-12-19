@@ -5,15 +5,21 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import dev.rourunisen.tapauth.R
+import dev.rourunisen.tapauth.data.AppConfiguration
+import dev.rourunisen.tapauth.service.ServiceStatusManager
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun HomeScreen(onStartScanning: () -> Unit, onViewDevices: () -> Unit, onSettings: () -> Unit) {
-    // Status display only; toggles were removed in favor of Settings controls
+    val context = LocalContext.current
+    val config = remember { AppConfiguration.getInstance(context) }
+    val udpRunning by ServiceStatusManager.udpRunning.collectAsState(initial = config.udpRunning)
+    val bleRunning by ServiceStatusManager.bleRunning.collectAsState(initial = config.bleRunning)
 
     Scaffold(topBar = { TopAppBar(title = { Text(stringResource(R.string.home_title)) }) }) {
         padding ->
@@ -37,7 +43,15 @@ fun HomeScreen(onStartScanning: () -> Unit, onViewDevices: () -> Unit, onSetting
                             style = MaterialTheme.typography.titleMedium,
                         )
                         Text(
-                            text = stringResource(R.string.home_port_display, 36692),
+                            text =
+                                when {
+                                    !config.udpEnabled ->
+                                        stringResource(R.string.home_status_disabled)
+                                    udpRunning ->
+                                        stringResource(R.string.home_port_running, config.udpPort)
+                                    else ->
+                                        stringResource(R.string.home_port_stopped, config.udpPort)
+                                },
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -58,7 +72,13 @@ fun HomeScreen(onStartScanning: () -> Unit, onViewDevices: () -> Unit, onSetting
                             style = MaterialTheme.typography.titleMedium,
                         )
                         Text(
-                            text = stringResource(R.string.home_ble_advertising),
+                            text =
+                                when {
+                                    !config.bleEnabled ->
+                                        stringResource(R.string.home_status_disabled)
+                                    bleRunning -> stringResource(R.string.home_ble_advertising)
+                                    else -> stringResource(R.string.home_status_stopped)
+                                },
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )

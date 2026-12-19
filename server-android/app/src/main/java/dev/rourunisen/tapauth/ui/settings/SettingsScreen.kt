@@ -31,6 +31,11 @@ import androidx.compose.ui.unit.dp
 import dev.rourunisen.tapauth.BuildConfig
 import dev.rourunisen.tapauth.R
 import dev.rourunisen.tapauth.data.AppConfiguration
+import dev.rourunisen.tapauth.data.DeviceRepository
+import dev.rourunisen.tapauth.data.PairedDevice
+import dev.rourunisen.tapauth.protocol.HashAlgorithm
+import dev.rourunisen.tapauth.protocol.SignatureAlgorithm
+import dev.rourunisen.tapauth.protocol.SymmetricAlgorithm
 import java.text.DateFormat
 import java.util.Date
 import kotlinx.coroutines.delay
@@ -42,6 +47,13 @@ import kotlinx.coroutines.withTimeoutOrNull
 fun SettingsScreen(onBack: () -> Unit) {
     val context = LocalContext.current
     val config = AppConfiguration.getInstance(context)
+    val deviceRepository = remember { DeviceRepository(context) }
+    // Protocol version and the cipher/hash/signature suite are negotiated per device at pairing
+    // time, so they are read from the stored pairings instead of being stated once for the app.
+    // `null` means "not read yet": rendering that as "no paired devices" would flash a wrong
+    // statement on the first frame.
+    var pairedDevices by remember { mutableStateOf<List<PairedDevice>?>(null) }
+    LaunchedEffect(Unit) { pairedDevices = deviceRepository.getAllPairedDevices() }
     val coroutineScope = rememberCoroutineScope()
     var showBatteryConfirm by remember { mutableStateOf(false) }
     var udpPortText by remember { mutableStateOf(config.udpPort.toString()) }
@@ -55,8 +67,13 @@ fun SettingsScreen(onBack: () -> Unit) {
     // Snackbar for showing error messages to the user
     val snackbarHostState = remember { SnackbarHostState() }
 
-    // Check background location permission status (re-check when screen is visible)
+    // Check permission statuses (re-check when screen is visible)
     var hasBackgroundLocation by remember { mutableStateOf(false) }
+    var hasLocalNetwork by remember {
+        mutableStateOf(
+            dev.rourunisen.tapauth.service.LocalNetworkPermission.isGranted(context),
+        )
+    }
     androidx.compose.runtime.LaunchedEffect(Unit) {
         while (true) {
             hasBackgroundLocation =
@@ -68,6 +85,8 @@ fun SettingsScreen(onBack: () -> Unit) {
                 } else {
                     true
                 }
+            hasLocalNetwork =
+                dev.rourunisen.tapauth.service.LocalNetworkPermission.isGranted(context)
             kotlinx.coroutines.delay(1000) // Check every second
         }
     }
@@ -76,10 +95,6 @@ fun SettingsScreen(onBack: () -> Unit) {
     val udpState by
         dev.rourunisen.tapauth.service.ServiceStatusManager.udpRunning.collectAsState(
             initial = config.udpRunning,
-        )
-    val bleState by
-        dev.rourunisen.tapauth.service.ServiceStatusManager.bleRunning.collectAsState(
-            initial = config.bleRunning,
         )
 
     // Handle system back button
@@ -164,13 +179,31 @@ fun SettingsScreen(onBack: () -> Unit) {
                 ) {
                     InfoRow(stringResource(R.string.settings_app_version), BuildConfig.VERSION_NAME)
                     HorizontalDivider()
-                    InfoRow(stringResource(R.string.settings_protocol_version), "1")
-                    HorizontalDivider(Modifier, DividerDefaults.Thickness, DividerDefaults.color)
-                    InfoRow(stringResource(R.string.settings_encryption), "AES-256-GCM")
-                    HorizontalDivider(Modifier, DividerDefaults.Thickness, DividerDefaults.color)
                     InfoRow(stringResource(R.string.settings_key_exchange), "X25519")
-                    HorizontalDivider(Modifier, DividerDefaults.Thickness, DividerDefaults.color)
-                    InfoRow(stringResource(R.string.settings_signing), "Ed25519")
+                    val devices = pairedDevices
+                    if (devices != null) {
+                        if (devices.isEmpty()) {
+                            HorizontalDivider(
+                                Modifier,
+                                DividerDefaults.Thickness,
+                                DividerDefaults.color,
+                            )
+                            Text(
+                                text = stringResource(R.string.devices_empty),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        } else {
+                            devices.forEach { device ->
+                                HorizontalDivider(
+                                    Modifier,
+                                    DividerDefaults.Thickness,
+                                    DividerDefaults.color,
+                                )
+                                InfoRow(device.displayName, negotiatedSuite(device))
+                            }
+                        }
+                    }
                 }
             }
 
@@ -379,6 +412,72 @@ fun SettingsScreen(onBack: () -> Unit) {
                         }
                     }
 
+                    // Local Network permission warning for UDP (Android 17+)
+                    if (
+                        dev.rourunisen.tapauth.service.LocalNetworkPermission.isRequired() &&
+                            !hasLocalNetwork &&
+                            udpEnabledState
+                    ) {
+                        Card(
+                            modifier = Modifier.fillMaxWidth(),
+                            colors =
+                                CardDefaults.cardColors(
+                                    containerColor = MaterialTheme.colorScheme.errorContainer,
+                                ),
+                        ) {
+                            Column(modifier = Modifier.padding(12.dp)) {
+                                Text(
+                                    stringResource(R.string.settings_local_network_required_title),
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = MaterialTheme.colorScheme.onErrorContainer,
+                                    fontWeight = FontWeight.Bold,
+                                )
+                                Text(
+                                    stringResource(
+                                        R.string.settings_local_network_required_description,
+                                    ),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onErrorContainer,
+                                    modifier = Modifier.padding(vertical = 4.dp),
+                                )
+                                Button(
+                                    onClick = {
+                                        val activity =
+                                            context as? dev.rourunisen.tapauth.MainActivity
+                                        if (activity != null) {
+                                            activity.requestLocalNetwork()
+                                        } else {
+                                            try {
+                                                val intent =
+                                                    Intent(
+                                                            android.provider.Settings
+                                                                .ACTION_APPLICATION_DETAILS_SETTINGS,
+                                                        )
+                                                        .apply {
+                                                            data =
+                                                                android.net.Uri.parse(
+                                                                    "package:${context.packageName}",
+                                                                )
+                                                            flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                                                        }
+                                                context.startActivity(intent)
+                                            } catch (e: Exception) {
+                                                Log.e(
+                                                    "SettingsScreen",
+                                                    "Failed to open settings",
+                                                    e,
+                                                )
+                                            }
+                                        }
+                                    },
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Text(stringResource(R.string.settings_grant_permission))
+                                }
+                            }
+                        }
+                    }
+
                     // Background location permission warning for BLE (Android 10+)
                     if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
                         if (!hasBackgroundLocation && bleEnabledState) {
@@ -543,6 +642,10 @@ private fun InfoRow(label: String, value: String) {
             text = label,
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
+            // A paired device's name can be up to 64 bytes long, so the label is the flexible
+            // half: it wraps in whatever the value leaves instead of pushing the value to zero
+            // width. For the short labels of the other rows this renders exactly as before.
+            modifier = Modifier.weight(1f),
         )
         Text(
             text = value,
@@ -551,3 +654,37 @@ private fun InfoRow(label: String, value: String) {
         )
     }
 }
+
+/**
+ * The suite [device] negotiated at pairing time, e.g. `v2 · AES-256-GCM · SHA-256 · Ed25519`.
+ *
+ * Every part comes from the stored pairing, so a device paired with a different suite shows its own
+ * values; an algorithm id this build does not know is left out rather than guessed.
+ */
+private fun negotiatedSuite(device: PairedDevice): String {
+    val parts = buildList {
+        add("v${device.protocolVersion}")
+        symmetricAlgorithmName(device.symmetricAlgorithm)?.let(::add)
+        hashAlgorithmName(device.hashAlgorithm)?.let(::add)
+        signatureAlgorithmName(device.signatureAlgorithm)?.let(::add)
+    }
+    return parts.joinToString(" · ")
+}
+
+private fun symmetricAlgorithmName(value: Int): String? =
+    when (value) {
+        SymmetricAlgorithm.AES_256_GCM.value -> "AES-256-GCM"
+        else -> null
+    }
+
+private fun hashAlgorithmName(value: Int): String? =
+    when (value) {
+        HashAlgorithm.SHA256.value -> "SHA-256"
+        else -> null
+    }
+
+private fun signatureAlgorithmName(value: Int): String? =
+    when (value) {
+        SignatureAlgorithm.ED25519.value -> "Ed25519"
+        else -> null
+    }

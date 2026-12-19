@@ -57,8 +57,21 @@ class ReplayMitigationCache(
         }
 
         // Defense 2: Nonce Check (Primary Defense)
-        // Reject if we've seen this challenge before
-        if (challengeCache.containsKey(challengeHex)) {
+        // Atomically check and insert under ConcurrentHashMap's per-key lock so two
+        // concurrent datagrams for the same challenge (e.g. IPv4/IPv6 multicast or a
+        // retransmit arriving on the same transport) can never both pass.
+        val expiryTime = nowSeconds + CACHE_EXPIRY_SECONDS
+        var alreadySeen = false
+        challengeCache.compute(challengeHex) { _, existingExpiry ->
+            if (existingExpiry != null && existingExpiry >= nowSeconds) {
+                alreadySeen = true
+                existingExpiry
+            } else {
+                alreadySeen = false
+                expiryTime
+            }
+        }
+        if (alreadySeen) {
             Log.w(
                 TAG,
                 "Replay detected: Challenge nonce already seen (challenge=${challengeHex.take(16)}...)",
@@ -67,11 +80,7 @@ class ReplayMitigationCache(
         }
 
         // Clean expired entries periodically
-        cleanExpired()
-
-        // Add this challenge to the cache with its expiry time
-        val expiryTime = nowSeconds + CACHE_EXPIRY_SECONDS
-        challengeCache[challengeHex] = expiryTime
+        cleanExpired(nowSeconds)
 
         Log.d(
             TAG,
@@ -81,8 +90,7 @@ class ReplayMitigationCache(
     }
 
     /** Remove expired entries from the cache. Called periodically during isReplay() checks. */
-    private fun cleanExpired() {
-        val nowSeconds = nowSecondsProvider()
+    private fun cleanExpired(nowSeconds: Long) {
         val sizeBefore = challengeCache.size
 
         challengeCache.entries.removeIf { (_, expiryTime) -> expiryTime < nowSeconds }

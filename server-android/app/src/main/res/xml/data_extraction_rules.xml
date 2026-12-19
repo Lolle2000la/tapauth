@@ -6,12 +6,15 @@
 -->
 <data-extraction-rules>
   <cloud-backup>
-    <!-- Exclude cryptographic keys and sensitive data from cloud backup -->
-    <exclude domain="sharedpref" path="tapauth_keystore.xml" />
+    <!-- Exclude paired-device CSKs and wrapped server keypair from cloud backup -->
+    <exclude domain="sharedpref" path="tapauth_devices.xml" />
+    <exclude domain="sharedpref" path="tapauth_server_keypair.xml" />
     <exclude domain="database" />
   </cloud-backup>
-  <!--
-    Device-to-device transfer is disabled to prevent key material from being
-    transferred to a new device. Users must re-pair devices after migration.
-    -->
+  <device-transfer>
+    <!-- Exclude paired-device CSKs and wrapped server keypair from device-to-device transfer -->
+    <exclude domain="sharedpref" path="tapauth_devices.xml" />
+    <exclude domain="sharedpref" path="tapauth_server_keypair.xml" />
+    <exclude domain="database" />
+  </device-transfer>
 </data-extraction-rules>

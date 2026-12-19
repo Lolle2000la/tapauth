@@ -8,6 +8,7 @@
   <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
   <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
   <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
+  <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
   <!-- Camera permission for QR code scanning -->
   <uses-permission android:name="android.permission.CAMERA" />
   <!-- Bluetooth permissions for BLE -->
@@ -15,7 +16,10 @@
   <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" />
   <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
   <uses-permission android:name="android.permission.BLUETOOTH_ADVERTISE" />
-  <uses-permission android:name="android.permission.BLUETOOTH_SCAN" />
+  <uses-permission
+    android:name="android.permission.BLUETOOTH_SCAN"
+    android:usesPermissionFlags="neverForLocation"
+  />
   <!-- Location permissions required for BLE scanning on Android 10+ -->
   <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
   <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
@@ -36,7 +40,7 @@
   <uses-feature android:name="android.hardware.bluetooth_le" android:required="false" />
   <application
     android:name=".TapAuthApplication"
-    android:allowBackup="true"
+    android:allowBackup="false"
     android:dataExtractionRules="@xml/data_extraction_rules"
     android:fullBackupContent="@xml/backup_rules"
     android:icon="@mipmap/ic_launcher"

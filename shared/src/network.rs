@@ -1,9 +1,7 @@
 pub mod discovery;
-pub mod tcp;
 pub mod udp;
 
 pub use discovery::*;
-pub use tcp::*;
 pub use udp::*;
 
 pub use udp::{get_multicast_interfaces, MulticastInterface};

@@ -3,6 +3,8 @@ post_install() {
   systemd-tmpfiles --create /usr/lib/tmpfiles.d/tapauth.conf
   systemctl daemon-reload
   systemctl enable --now tapauthd.socket
+  echo "To use tapauth-config and desktop screen lockers, add your user to tapauthd-clients:"
+  echo "  sudo usermod -aG tapauthd-clients <username>  (then log out and back in)"
 }
 
 post_upgrade() {

@@ -5,7 +5,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.os.Build
 import androidx.core.app.NotificationManagerCompat
-import dev.rourunisen.tapauth.service.AuthenticationService
+import dev.rourunisen.tapauth.crypto.initLogging
 
 class TapAuthApplication : Application() {
 
@@ -59,6 +59,12 @@ class TapAuthApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
+
+        // Install the Rust tracing layer exactly once for the process, before any
+        // crypto call, so `tracing` events from `shared` reach logcat under the
+        // `TapAuthNative` tag. Subscriber installation is idempotent in Rust
+        // (`std::sync::Once`).
+        initLogging()
 
         // Create notification channel for foreground service
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -126,21 +132,8 @@ class TapAuthApplication : Application() {
                 }
 
             if (hasNotificationPermission) {
-                AuthenticationService.start(this)
-
-                // Start BLE GATT service as a foreground service (service will
-                // call startForeground itself). Use startForegroundService on O+.
-                val bleIntent =
-                    android.content.Intent(
-                        this,
-                        dev.rourunisen.tapauth.ble.BleGattService::class.java,
-                    )
-                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
-                    startForegroundService(bleIntent)
-                } else {
-                    startService(bleIntent)
-                }
-                android.util.Log.i("TapAuthApplication", "Background services started")
+                dev.rourunisen.tapauth.service.BackgroundServices.sync(this)
+                android.util.Log.i("TapAuthApplication", "Background services synced")
             } else {
                 android.util.Log.w(
                     "TapAuthApplication",
