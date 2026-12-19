@@ -6,6 +6,7 @@ import android.app.NotificationManager
 import android.os.Build
 import androidx.core.app.NotificationManagerCompat
 import dev.rourunisen.tapauth.service.AuthenticationService
+import dev.rourunisen.tapauth.service.LocalNetworkPermission
 
 class TapAuthApplication : Application() {
 
@@ -126,7 +127,14 @@ class TapAuthApplication : Application() {
                 }
 
             if (hasNotificationPermission) {
-                AuthenticationService.start(this)
+                if (LocalNetworkPermission.isGranted(this)) {
+                    AuthenticationService.start(this)
+                } else {
+                    android.util.Log.w(
+                        "TapAuthApplication",
+                        "Skipping AuthenticationService start - ACCESS_LOCAL_NETWORK permission not granted.",
+                    )
+                }
 
                 // Start BLE GATT service as a foreground service (service will
                 // call startForeground itself). Use startForegroundService on O+.

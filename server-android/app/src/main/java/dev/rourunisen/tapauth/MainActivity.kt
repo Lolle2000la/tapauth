@@ -65,6 +65,7 @@ class MainActivity : FragmentActivity() {
     internal val locationGranted = mutableStateOf(false)
     internal val backgroundLocationGranted = mutableStateOf(false)
     internal val notificationGranted = mutableStateOf(false)
+    internal val localNetworkGranted = mutableStateOf(false)
 
     // Request codes for classic permission requests
     companion object {
@@ -74,6 +75,7 @@ class MainActivity : FragmentActivity() {
         private const val REQUEST_LOCATION = 3
         private const val REQUEST_NOTIFICATION = 4
         private const val REQUEST_BACKGROUND_LOCATION = 5
+        private const val REQUEST_LOCAL_NETWORK = 6
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -342,6 +344,28 @@ class MainActivity : FragmentActivity() {
             } else {
                 true // Not needed on older versions
             }
+
+        // Check local network access (Android 17+)
+        localNetworkGranted.value =
+            dev.rourunisen.tapauth.service.LocalNetworkPermission.isGranted(this)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        val hadLocalNetwork = localNetworkGranted.value
+        checkAllPermissions()
+        if (
+            !hadLocalNetwork &&
+                localNetworkGranted.value &&
+                dev.rourunisen.tapauth.data.AppConfiguration.getInstance(this).udpEnabled
+        ) {
+            try {
+                dev.rourunisen.tapauth.service.AuthenticationService.stop(this)
+                dev.rourunisen.tapauth.service.AuthenticationService.start(this)
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to restart AuthenticationService on resume: ${e.message}")
+            }
+        }
     }
 
     fun requestCamera() {
@@ -416,6 +440,18 @@ class MainActivity : FragmentActivity() {
         }
     }
 
+    fun requestLocalNetwork() {
+        if (dev.rourunisen.tapauth.service.LocalNetworkPermission.isRequired()) {
+            requestPermissions(
+                arrayOf(Manifest.permission.ACCESS_LOCAL_NETWORK),
+                REQUEST_LOCAL_NETWORK,
+            )
+        } else {
+            localNetworkGranted.value = true
+            checkAllPermissions()
+        }
+    }
+
     override fun onRequestPermissionsResult(
         requestCode: Int,
         permissions: Array<out String>,
@@ -447,7 +483,14 @@ class MainActivity : FragmentActivity() {
                 // If notification permission was just granted, start the background services
                 if (notificationGranted.value) {
                     try {
-                        dev.rourunisen.tapauth.service.AuthenticationService.start(this)
+                        if (dev.rourunisen.tapauth.service.LocalNetworkPermission.isGranted(this)) {
+                            dev.rourunisen.tapauth.service.AuthenticationService.start(this)
+                        } else {
+                            Log.w(
+                                TAG,
+                                "Skipping AuthenticationService start after notification grant - ACCESS_LOCAL_NETWORK permission not granted",
+                            )
+                        }
                         val bleIntent =
                             Intent(this, dev.rourunisen.tapauth.ble.BleGattService::class.java)
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -464,6 +507,27 @@ class MainActivity : FragmentActivity() {
                     }
                 }
             }
+            REQUEST_LOCAL_NETWORK -> {
+                localNetworkGranted.value =
+                    grantResults.isNotEmpty() &&
+                        grantResults[0] == PackageManager.PERMISSION_GRANTED
+
+                if (
+                    localNetworkGranted.value &&
+                        dev.rourunisen.tapauth.data.AppConfiguration.getInstance(this).udpEnabled
+                ) {
+                    try {
+                        dev.rourunisen.tapauth.service.AuthenticationService.stop(this)
+                        dev.rourunisen.tapauth.service.AuthenticationService.start(this)
+                        Log.i(
+                            TAG,
+                            "Restarted AuthenticationService after ACCESS_LOCAL_NETWORK permission granted",
+                        )
+                    } catch (e: Exception) {
+                        Log.e(TAG, "Failed to restart AuthenticationService: ${e.message}")
+                    }
+                }
+            }
         }
 
         checkAllPermissions()
@@ -473,7 +537,8 @@ class MainActivity : FragmentActivity() {
         return cameraGranted.value &&
             bluetoothGranted.value &&
             locationGranted.value &&
-            notificationGranted.value
+            notificationGranted.value &&
+            localNetworkGranted.value
     }
 
     override fun onDestroy() {
@@ -548,6 +613,7 @@ fun PermissionRequestScreen(activity: MainActivity?) {
     val backgroundLocationGranted by
         activity?.backgroundLocationGranted ?: remember { mutableStateOf(false) }
     val notificationGranted by activity?.notificationGranted ?: remember { mutableStateOf(false) }
+    val localNetworkGranted by activity?.localNetworkGranted ?: remember { mutableStateOf(false) }
 
     Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
         Column(
@@ -620,6 +686,18 @@ fun PermissionRequestScreen(activity: MainActivity?) {
                 isGranted = notificationGranted,
                 onClick = { activity?.requestNotification() },
             )
+
+            // Local Network Permission (Android 17+)
+            if (dev.rourunisen.tapauth.service.LocalNetworkPermission.isRequired()) {
+                Spacer(modifier = Modifier.height(12.dp))
+
+                PermissionButton(
+                    label = "Local Network",
+                    description = "For Wi-Fi / LAN authentication and pairing",
+                    isGranted = localNetworkGranted,
+                    onClick = { activity?.requestLocalNetwork() },
+                )
+            }
         }
     }
 }

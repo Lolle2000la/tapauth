@@ -101,6 +101,9 @@
     <string name="settings_location_steps_title">Steps to grant permission:</string>
     <string name="settings_location_steps">1. Tap \'Open Settings\' below\n2. Tap \'Permissions\'\n3. Tap \'Location\'\n4. Select \'Allow all the time\'</string>
     <string name="settings_open_settings">Open Settings</string>
+    <string name="settings_local_network_required_title">⚠️ Local Network Permission Required</string>
+    <string name="settings_local_network_required_description">Android 17+ blocks local network and multicast traffic until you grant the Local Network permission.</string>
+    <string name="settings_grant_permission">Grant Permission</string>
     <string name="settings_service_status">Service status:</string>
     <string name="settings_udp_last_started">UDP listener last started: %1$s</string>
     <string name="settings_ble_last_started">BLE GATT last started: %1$s</string>

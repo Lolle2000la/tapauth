@@ -8,6 +8,7 @@ import android.os.Build
 import android.util.Log
 import androidx.core.app.ActivityCompat
 import dev.rourunisen.tapauth.service.AuthenticationService
+import dev.rourunisen.tapauth.service.LocalNetworkPermission
 
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
@@ -41,8 +42,15 @@ class BootReceiver : BroadcastReceiver() {
 
                 // Only start UDP service if user has it enabled
                 if (config.udpEnabled) {
-                    Log.d("BootReceiver", "UDP service enabled, starting...")
-                    AuthenticationService.start(context)
+                    if (LocalNetworkPermission.isGranted(context)) {
+                        Log.d("BootReceiver", "UDP service enabled, starting...")
+                        AuthenticationService.start(context)
+                    } else {
+                        Log.w(
+                            "BootReceiver",
+                            "Skipping UDP service start - ACCESS_LOCAL_NETWORK permission not granted",
+                        )
+                    }
                 } else {
                     Log.d("BootReceiver", "UDP service disabled by user preference, skipping")
                 }
